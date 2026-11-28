@@ -17,6 +17,8 @@ import { DataState } from './components/v4/DataState';
 import { EvidenceTooltip } from './components/v4/EvidenceTooltip';
 import { MetricCard } from './components/v4/MetricCard';
 import { ProgressRing } from './components/v4/ProgressRing';
+import { PlanningWorkspace } from './components/v4/PlanningWorkspace';
+import type { PlanningRpc } from './planning/client';
 import { ThemeProvider } from './components/v4/ThemeProvider';
 import './style.css';
 import './components/v4/v4-components.css';
@@ -28,7 +30,7 @@ const supabase = configured ? createClient(rawUrl, key) : null;
 const garminToday = () => new Intl.DateTimeFormat('sv-SE', {
   timeZone: import.meta.env.VITE_GARMIN_TIMEZONE || 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit',
 }).format(new Date());
-type Section = 'overview'|'training'|'training-load'|'recovery'|'performance'|'calendar'|'activities'|'insights'|'advanced'|'quality'|'planning-preview'|'goals-preview'|'performance-preview';
+type Section = 'overview'|'training'|'training-load'|'recovery'|'performance'|'calendar'|'activities'|'insights'|'advanced'|'quality'|'planning'|'planning-preview'|'goals-preview'|'performance-preview';
 const isRun = (a:ActivityRow) => a.type==='running'||a.type==='trail_running';
 const num=(v:number|null|undefined,d=1)=>v==null||!Number.isFinite(v)?'—':v.toLocaleString('it-IT',{minimumFractionDigits:d,maximumFractionDigits:d});
 const avg=(v:(number|null|undefined)[])=>{const n=v.filter((x):x is number=>x!=null&&Number.isFinite(x));return n.length?n.reduce((a,b)=>a+b,0)/n.length:null;};
@@ -39,7 +41,7 @@ const paceText=(s:number|null)=>s==null?'—':`${Math.floor(s/60)}:${String(s%60
 const dateLabel=(s:string)=>new Date(`${s}T12:00:00`).toLocaleDateString('it-IT',{day:'2-digit',month:'short',year:'numeric'});
 const monday=(s:string)=>{const d=new Date(`${s}T12:00:00Z`);d.setUTCDate(d.getUTCDate()-((d.getUTCDay()+6)%7));return d.toISOString().slice(0,10);};
 const plusDays=(s:string,n:number)=>{const d=new Date(`${s}T12:00:00Z`);d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10);};
-const navItems:[Section,string,typeof Activity][]=[['overview','Panoramica',LayoutDashboard],['training','Allenamenti',Route],['training-load','Training Load',BarChart3],['recovery','Recupero',HeartPulse],['performance','Prestazioni',Gauge],['calendar','Calendario',CalendarDays],['activities','Archivio attività',Footprints],['insights','Insights',Sparkles],['advanced','Advanced Analytics',TrendingUp],['quality','Qualità dei dati',Database],['planning-preview','Planning · Anteprima V4',CalendarDays],['goals-preview','Goal Center · Anteprima V4',Target],['performance-preview','Performance Lab · Anteprima V4',Beaker]];
+const navItems:[Section,string,typeof Activity][]=[['overview','Panoramica',LayoutDashboard],['training','Allenamenti',Route],['training-load','Training Load',BarChart3],['recovery','Recupero',HeartPulse],['performance','Prestazioni',Gauge],['calendar','Calendario',CalendarDays],['activities','Archivio attività',Footprints],['insights','Insights',Sparkles],['advanced','Advanced Analytics',TrendingUp],['quality','Qualità dei dati',Database],['planning','Planning · V4.2',CalendarDays],['planning-preview','Planning · Anteprima V4',CalendarDays],['goals-preview','Goal Center · Anteprima V4',Target],['performance-preview','Performance Lab · Anteprima V4',Beaker]];
 const csvCell=(v:unknown)=>`"${String(v??'').replace(/"/g,'""')}"`;
 function exportCsv(rows:Record<string,unknown>[],name:string){const cols=Object.keys(rows[0]||{});const csv='\uFEFF'+[cols.map(csvCell).join(';'),...rows.map(r=>cols.map(k=>csvCell(r[k])).join(';'))].join('\r\n');const blob=new Blob([csv],{type:'text/csv;charset=utf-8'});const href=URL.createObjectURL(blob);const a=document.createElement('a');a.href=href;a.download=name;a.click();URL.revokeObjectURL(href);}
 function App(){
@@ -50,6 +52,8 @@ function App(){
  const identity = React.useRef<string | false | null>(null);
  const signingOut = React.useRef(false);
  const [today, setToday] = React.useState(garminToday);
+ const planningRpc: PlanningRpc | null = React.useMemo(() => supabase ? (name, args, signal) => supabase.rpc(name, args)
+   .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(30000)])) as unknown as PromiseLike<{data:unknown;error:{code?:string}|null;status?:number}> : null, []);
  React.useEffect(() => {
    const timer = window.setInterval(() => setToday(garminToday()), 30000);
    return () => window.clearInterval(timer);
@@ -184,7 +188,7 @@ function App(){
    status={payload?.metadata?'API V2':payload?'API legacy':'Archivio'} onRefresh={()=>void load()} refreshing={loading}
    headerContent={section==='overview'?<div className="v4-live-heading"><span>GARMIN COACHING HUB · V4</span><h1>La tua performance.</h1><small>Dashboard · allenamento, performance e recupero</small></div>:undefined}
    headerControls={section==='overview'?<div className="v4-live-period">{rangeControl}</div>:undefined}>
-   <div className={`content ${section==='overview'?'v4-home-content':''}`}>{section!=='overview'&&<div className="page-head"><div><p className="eyebrow">GARMIN COACHING HUB · V4.0</p><h1>{sectionTitle}<span className="dot">.</span></h1><p className="subheading">Questa sezione usa i dati e gli stati disponibili nel tuo archivio privato.</p></div><div className="filters">{rangeControl}</div></div>}{error&&<div className="errorbox" role="alert">{error}</div>}{loading&&<div className="panel empty" role="status">{progress ? `Trasferimento archivio · ${progress.loaded}/${progress.total} righe` : 'Caricamento dei dati Garmin…'}</div>}{payload&&!error&&<>
+   <div className={`content ${section==='overview'?'v4-home-content':''}`}>{section!=='overview'&&<div className="page-head"><div><p className="eyebrow">GARMIN COACHING HUB · V4.2</p><h1>{sectionTitle}<span className="dot">.</span></h1><p className="subheading">Questa sezione usa i dati e gli stati disponibili nel tuo archivio privato.</p></div><div className="filters">{rangeControl}</div></div>}{error&&<div className="errorbox" role="alert">{error}</div>}{loading&&<div className="panel empty" role="status">{progress ? `Trasferimento archivio · ${progress.loaded}/${progress.total} righe` : 'Caricamento dei dati Garmin…'}</div>}{section==='planning'&&planningRpc&&<PlanningWorkspace key={session} rpc={planningRpc} archive={payload} today={today}/>}{payload&&!error&&<>
  {!payload.metadata&&<p className="note">API legacy · massimo 2.000 righe per collezione. Copertura sconosciuta.</p>}
  {section==='quality'&&<QualityCenter archive={payload} period={period} today={today}/>}
  {section==='planning-preview'&&<section className="v4-preview-page"><DataState kind="empty" title="Planning · anteprima V4">La pianificazione non è ancora collegata a un archivio di sedute. V4.1 definirà il modello e le autorizzazioni. Nessuna sessione è stata creata o salvata.</DataState><ChartPanel title="Calendario allenamenti" description="Anteprima della struttura, senza sedute dell'atleta." unit="Settimana" state={{kind:'empty',message:'Il calendario pianificato sarà disponibile dopo l’introduzione delle API Planning.'}}/><div className="v4-demo-label">Esempio di layout · Dati dimostrativi</div><article className="v4-demo-workout"><CalendarDays size={21} aria-hidden="true"/><div><h2>Seduta dimostrativa</h2><p>Corsa facile · durata e data non collegate ad attività reali</p></div><span>Non salvata</span></article></section>}

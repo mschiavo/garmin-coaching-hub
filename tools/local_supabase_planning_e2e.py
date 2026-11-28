@@ -1,7 +1,8 @@
 """Exercise V4.1 Planning RPCs against an isolated local Supabase stack."""
 from __future__ import annotations
 
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,7 @@ import secrets
 import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
+from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.conninfo import make_conninfo
@@ -29,6 +31,7 @@ RPC_FILES = (
     "supabase/migrations/0035_staging_reliability.sql",
     "supabase/migrations/0036_v41_planning.sql",
     "supabase/migrations/0037_v41_planning_rpc.sql",
+    "supabase/migrations/0038_v42_coach_persistence.sql",
 )
 
 
@@ -68,7 +71,8 @@ def _credentials() -> tuple[dict[str, str], str]:
             raise LocalTargetError("Identità cluster non corrispondente")
         for relative in RPC_FILES:
             conn.execute((ROOT / relative).read_text(encoding="utf-8"), prepare=False)
-        conn.execute(fixture_sql(date.today(), False, database="postgres", system_id=expected_id,
+        reference = datetime.now(ZoneInfo("Europe/Rome")).date()
+        conn.execute(fixture_sql(reference, False, database="postgres", system_id=expected_id,
                                  local_supabase=True), prepare=False)
     return env, expected_id
 
@@ -225,6 +229,102 @@ def run() -> None:
                                     "Accept-Profile": "planning_private"}, timeout=20, allow_redirects=False)
         if private.status_code != 406:
             raise LocalTargetError("Schema privato esposto da PostgREST")
+
+        # V4.2 RPC regression: the activity id stays decimal text, manual linking
+        # is explicit, and stale writes are rejected without automatic retry.
+        manual_session = _rpc(http, base, key, "planning_create_session_v1", {
+            "p_session_date": "2026-08-06", "p_sport": "running", "p_session_type": "easy",
+            "p_title": "Synthetic manual-link session", "p_cycle_id": cycle_id,
+            "p_week_start": "2026-08-03", "p_ordinal": 1,
+        }, allowed_token)
+        if manual_session.status_code != 200:
+            raise LocalTargetError("Creazione seduta per link manuale non riuscita")
+        manual_session_id = manual_session.json().get("session", {}).get("id")
+        links_page = _rpc(http, base, key, "planning_list_activity_links_v1", {
+            "p_session_id": None, "p_limit": 100, "p_after_id": None, "p_expected_revision": None,
+        }, allowed_token)
+        expected_revision = links_page.json().get("revision") if links_page.status_code == 200 else None
+        linked = _rpc(http, base, key, "planning_link_activity_v1", {
+            "p_session_id": manual_session_id, "p_activity_id": "9010000000000001",
+            "p_expected_revision": expected_revision, "p_confirm": True,
+        }, allowed_token)
+        if linked.status_code != 200 or linked.json().get("link", {}).get("activity_id") != "9010000000000001":
+            raise LocalTargetError("Link manuale attività non riuscito o bigint alterato")
+        links = _rpc(http, base, key, "planning_list_activity_links_v1", {
+            "p_session_id": manual_session_id, "p_limit": 100, "p_after_id": None, "p_expected_revision": None,
+        }, allowed_token)
+        active_link = links.json().get("rows", [{}])[0].get("id") if links.status_code == 200 else None
+        if not isinstance(active_link, str):
+            raise LocalTargetError("Persistenza del link manuale non verificata")
+        stale_unlink = _rpc(http, base, key, "planning_unlink_activity_v1", {
+            "p_link_id": active_link, "p_expected_revision": expected_revision,
+        }, allowed_token)
+        if stale_unlink.status_code != 500 or stale_unlink.json().get("code") != "40001":
+            raise LocalTargetError("Scrittura link con revisione obsoleta non rifiutata")
+        unlink_revision = links.json().get("revision")
+        unlinked = _rpc(http, base, key, "planning_unlink_activity_v1", {
+            "p_link_id": active_link, "p_expected_revision": unlink_revision,
+        }, allowed_token)
+        if unlinked.status_code != 200:
+            raise LocalTargetError("Annullamento link manuale non riuscito")
+
+        # Rejection is append-only and idempotent across a double click. The
+        # second identical request returns the same decision rather than adding one.
+        current = _rpc(http, base, key, "planning_list_cycles_v1", {"p_limit": 100}, allowed_token)
+        snapshot = current.json().get("revision") if current.status_code == 200 else None
+        archive_revision = None
+        with psycopg.connect(make_conninfo(host="127.0.0.1", port=DB_PORT_EXPECTED, dbname="postgres",
+                                           user="postgres", password=unquote(dsn.password), connect_timeout=10)) as conn:
+            archive_revision = str(conn.execute("SELECT revision FROM coaching.intelligence_state WHERE singleton").fetchone()[0])
+        decision_date = datetime.now(ZoneInfo("Europe/Rome")).date()
+        decision_args = {
+            "p_proposal_id": f"gch-coach-rules/0.1.0:abstain:insufficient-plan:{cycle_id}",
+            "p_cycle_id": cycle_id, "p_expected_cycle_revision": "2", "p_session_id": None,
+            "p_expected_session_revision": None, "p_expected_api_revision": snapshot,
+            "p_archive_revision": archive_revision, "p_algorithm_version": "gch-coach-rules/0.1.0",
+            "p_reference_date": decision_date.isoformat(),
+            "p_valid_until": (decision_date + timedelta(days=7)).isoformat(),
+            "p_decision": "rejected", "p_change": None,
+        }
+        def record_rejection() -> requests.Response:
+            with requests.Session() as concurrent_http:
+                concurrent_http.trust_env = False
+                return _rpc(concurrent_http, base, key, "planning_record_coach_decision_v1", decision_args, allowed_token)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            concurrent_results = [future.result(timeout=30) for future in
+                                  (executor.submit(record_rejection), executor.submit(record_rejection))]
+        repeated = _rpc(http, base, key, "planning_record_coach_decision_v1", decision_args, allowed_token)
+        decision_ids = [response.json().get("decision_id") if response.status_code == 200 else None
+                        for response in concurrent_results]
+        if (any(response.status_code != 200 for response in concurrent_results)
+                or not decision_ids[0] or decision_ids[0] != decision_ids[1]
+                or repeated.status_code != 200 or repeated.json().get("decision_id") != decision_ids[0]
+                or repeated.json().get("idempotent") is not True):
+            raise LocalTargetError("Doppio click concorrente sulla decisione non idempotente")
+        decisions = _rpc(http, base, key, "planning_list_coach_decisions_v1", {
+            "p_limit": 100, "p_after_id": None, "p_expected_revision": None,
+        }, allowed_token)
+        if decisions.status_code != 200 or not any(row.get("decision") == "rejected" for row in decisions.json().get("rows", [])):
+            raise LocalTargetError("Storico decisioni coach non leggibile")
+
+        # The ephemeral Auth credentials are handed only to the following job
+        # steps through GitHub's private per-job environment file, never stdout.
+        github_env = os.environ.get("GITHUB_ENV")
+        if github_env:
+            values = {
+                "VITE_SUPABASE_URL": base,
+                "VITE_SUPABASE_PUBLISHABLE_KEY": key,
+                "GCH_E2E_ALLOWED_EMAIL": allowed_email,
+                "GCH_E2E_ALLOWED_PASSWORD": allowed_password,
+                "GCH_E2E_DENIED_EMAIL": denied_email,
+                "GCH_E2E_DENIED_PASSWORD": denied_password,
+            }
+            if any("\n" in value or "\r" in value for value in values.values()):
+                raise LocalTargetError("Credenziali sintetiche non valide per il runner")
+            with open(github_env, "a", encoding="utf-8") as output:
+                for name, value in values.items():
+                    output.write(f"{name}={value}\n")
     print("Planning RPC E2E: install SQL, Auth allowlist, CRUD, revisione, cambio account e cleanup readiness superati.")
 
 

@@ -11,7 +11,7 @@ export type AthleteGoal = { id: string; kind: 'distance' | 'race' | 'consistency
 export type PlanCycle = { id: string; start: string; end: string; goalId?: string | null; provenance: string };
 export type PlannedWorkout = {
   id: string; date: string; title: string; kind: 'easy' | 'quality' | 'long' | 'cross_training' | 'rest';
-  durationMinutes: number | null; intensity: 'easy' | 'moderate' | 'hard' | 'unspecified'; status: 'planned' | 'completed' | 'cancelled';
+  durationMinutes: number | null; intensity: 'easy' | 'moderate' | 'hard' | 'unspecified'; status: 'planned' | 'completed' | 'skipped' | 'cancelled';
 };
 export type ObservedActivity = ActivityRow & { plannedWorkoutId?: string | null; provenance?: string };
 export type RecoverySignal = { metric: string; value: number | null; baseline: number | null; baselineSampleCount: number; status: EvidenceStatus; source: string; observedOn: string | null };
@@ -86,12 +86,12 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
     if (!isCivilDate(activity.date)) return true;
     if (!activity.plannedWorkoutId) return false;
     const workout = workoutMap.get(activity.plannedWorkoutId);
-    return !workout || workout.status === 'cancelled' || workout.date !== activity.date;
+    return !workout || workout.status === 'cancelled' || workout.status === 'skipped';
   });
   const conflicts = workouts.conflicts.size > 0 || activities.conflicts.size > 0;
   const badWorkout = workouts.rows.some(w => !isCivilDate(w.date) || typeof w.title !== 'string' || !w.title.trim() ||
     !['easy', 'quality', 'long', 'cross_training', 'rest'].includes(w.kind) || !['easy', 'moderate', 'hard', 'unspecified'].includes(w.intensity) ||
-    !['planned', 'completed', 'cancelled'].includes(w.status) ||
+    !['planned', 'completed', 'skipped', 'cancelled'].includes(w.status) ||
     (w.durationMinutes !== null && (!Number.isFinite(w.durationMinutes) || w.durationMinutes <= 0)));
   const cycleMismatch = !!input.cycle && workouts.rows.some(w => w.date < input.cycle!.start || w.date > input.cycle!.end);
   const invalid = !validReference || !cycleValid || conflicts || badWorkout || cycleMismatch || coverageConflict ||
@@ -121,7 +121,7 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
     source: 'daily_summary', observedOn: signal.latest?.date ?? null,
   }));
 
-  const past = workouts.rows.filter(w => w.status !== 'cancelled' && w.date < date && (!input.cycle || (w.date >= input.cycle.start && w.date <= input.cycle.end)))
+  const past = workouts.rows.filter(w => w.status !== 'cancelled' && w.status !== 'skipped' && w.date < date && (!input.cycle || (w.date >= input.cycle.start && w.date <= input.cycle.end)))
     .sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
   const future = workouts.rows.filter(w => w.status === 'planned' && w.date >= date && w.date <= futureEnd).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
   const activityByWorkout = new Map<string, ObservedActivity[]>();
@@ -166,11 +166,11 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
   } else if (input.goal?.kind === 'race' && input.goal.targetDate && input.goal.targetDate >= date && input.goal.targetDate <= futureEnd) {
     proposals.push(proposal({ id: `${COACHING_RULESET_VERSION}:abstain:event:${input.goal.id}:${input.goal.targetDate}`, decision: 'abstain', severity: 'caution', title: 'Gara nell’orizzonte di valutazione',
       explanation: 'La gara indicata è entro i prossimi sette giorni. Questo MVP non dispone di regole specifiche di tapering o post-gara: non modifica sedute vicino all’evento e richiede revisione umana.', reason_codes: ['GOAL_EVENT_WITHIN_HORIZON', 'EVENT_CONTEXT_UNMODELED'], evidence: [planEvidence, loadEvidence, recoveryEvidence, goalEvidence], change: null, alternatives: ['Confermare il piano gara e il recupero con atleta/coach.'], validUntil: validity }));
-  } else if (missed.length >= rules.reviewAfterVerifiedMisses && future.some(w => w.kind === 'quality' && w.intensity === 'hard')) {
-    const before = future.find(w => w.kind === 'quality' && w.intensity === 'hard')!;
-    const after: PlannedWorkout = { ...before, title: `${before.title} · versione facile proposta`, kind: 'easy', intensity: 'easy' };
+  } else if (missed.length >= rules.reviewAfterVerifiedMisses && future.some(w => w.kind === 'quality')) {
+    const before = future.find(w => w.kind === 'quality')!;
+    const after: PlannedWorkout = { ...before, title: `${before.title} · versione facile proposta`, kind: 'easy', intensity: 'unspecified' };
     proposals.push(proposal({ id: `${COACHING_RULESET_VERSION}:modify:${before.id}:${before.date}`, decision: 'modify', severity: 'caution', title: 'Rivedere una seduta futura',
-      explanation: `${missed.length} sedute pianificate non risultano associate ad attività in giornate con copertura verificata. Come revisione prudenziale del calendario (non come valutazione di fatica), valuta di convertire una seduta intensa in facile. Non recuperare automaticamente le sedute mancanti.`, reason_codes: ['REPEATED_VERIFIED_PLAN_DEVIATION', 'NO_AUTOMATIC_CATCH_UP'], evidence: [planEvidence, loadEvidence, recoveryEvidence, performanceEvidence], change: { before, after }, alternatives: baseAlternatives, validUntil: validity }));
+      explanation: `${missed.length} sedute pianificate non risultano associate ad attività in giornate con copertura verificata. Come revisione prudenziale del calendario (non come valutazione di fatica), valuta di convertire la seduta di qualità pianificata in facile. L'intensità non è dedotta dal piano. Non recuperare automaticamente le sedute mancanti.`, reason_codes: ['REPEATED_VERIFIED_PLAN_DEVIATION', 'NO_AUTOMATIC_CATCH_UP'], evidence: [planEvidence, loadEvidence, recoveryEvidence, performanceEvidence], change: { before, after }, alternatives: baseAlternatives, validUntil: validity }));
   } else if (missed.length > 0) {
     proposals.push(proposal({ id: `${COACHING_RULESET_VERSION}:abstain:verified-deviation`, decision: 'abstain', severity: 'info', title: 'Scostamento verificato: nessun recupero automatico',
       explanation: `Sono state verificate ${missed.length} sedute pianificate senza attività associata, ma non c’è una seduta intensa eleggibile nell’orizzonte. Il motore non accumula né riprogramma sedute in automatico.`, reason_codes: ['VERIFIED_DEVIATION_NO_ELIGIBLE_TARGET', 'NO_AUTOMATIC_CATCH_UP'], evidence: [planEvidence, loadEvidence], change: null, alternatives: baseAlternatives, validUntil: validity }));

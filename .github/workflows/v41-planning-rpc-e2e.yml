@@ -6,6 +6,17 @@ on:
       - feature/v4-visual-foundation
     paths:
       - .github/workflows/v41-planning-rpc-e2e.yml
+      - dashboard/src/components/v4/PlanningWorkspace.tsx
+      - dashboard/src/main.tsx
+      - dashboard/src/analytics/coaching.ts
+      - dashboard/src/components/v4/v4-components.css
+      - dashboard/src/analytics/planningAdapter.ts
+      - dashboard/src/planning/client.ts
+      - dashboard/tests/planning.integration.spec.ts
+      - dashboard/tests/coaching.test.mjs
+      - dashboard/playwright.integration.config.ts
+      - dashboard/package.json
+      - dashboard/package-lock.json
       - tools/local_supabase_e2e.py
       - tools/local_supabase_planning_e2e.py
       - tools/staging_fixture.py
@@ -15,6 +26,7 @@ on:
       - supabase/migrations/0035_staging_reliability.sql
       - supabase/migrations/0036_v41_planning.sql
       - supabase/migrations/0037_v41_planning_rpc.sql
+      - supabase/migrations/0038_v42_coach_persistence.sql
       - tests/test_v41_planning_e2e_workflow.py
       - tests/test_v41_planning_rpc_contract.py
       - tests/sql/v41_planning_contract.py
@@ -46,6 +58,13 @@ jobs:
 
       - name: Install pinned Supabase test dependencies
         run: python -m pip install --disable-pip-version-check --no-input 'psycopg[binary]==3.2.6' 'requests==2.32.3'
+
+      - name: Set up fixed Node runtime for dashboard integration
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.13.1'
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
 
       - name: Install pinned Supabase CLI
         uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3
@@ -206,9 +225,27 @@ jobs:
           printf 'phase=container_identity category=success count=4 running=4 postgres=1 auth=1 postgrest=1 kong=1 network=isolated loopback=true cluster_id=validated\n'
 
       - name: Install SQL and exercise Auth, allowlist, RPC persistence and account switching
+        id: rpc-tests
         run: python -m tools.local_supabase_planning_e2e
 
+      - name: Install dashboard dependencies and build against local Supabase
+        id: dashboard-build
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install pinned Playwright browser
+        working-directory: dashboard
+        run: npx playwright install --with-deps chromium
+
+      - name: Exercise authenticated Planning UI and V3.4.1 account switching
+        id: browser-tests
+        working-directory: dashboard
+        run: npm run test:integration
+
       - name: Stop ephemeral stack and remove synthetic credentials
+        id: cleanup
         if: always()
         shell: bash
         run: |
@@ -247,10 +284,13 @@ jobs:
         if: always()
         env:
           TARGET: ${{ steps.target.outcome }}
-          RPC_E2E: ${{ job.status }}
+          RPC_E2E: ${{ steps.rpc-tests.outcome }}
+          DASHBOARD_BUILD: ${{ steps.dashboard-build.outcome }}
+          BROWSER: ${{ steps.browser-tests.outcome }}
+          CLEANUP: ${{ steps.cleanup.outcome }}
         run: |
           {
-            echo '# V4.1 Planning RPC E2E'
+            echo '# V4.2 Planning, Garmin linking and coaching E2E'
             echo "Commit testato: ${GITHUB_SHA}"
             echo 'Ambiente: GitHub-hosted runner effimero, Supabase CLI 3.4.0, immagini container esatte, Auth/PostgREST locali.'
             echo 'Nessun secret repository, servizio cloud, Garmin reale o NAS configurato.'
@@ -258,5 +298,7 @@ jobs:
             echo '|---|---|'
             echo "| Identità stack, rete, immagini e loopback | $TARGET |"
             echo "| SQL, RPC, Auth allowlist, revisioni, persistenza e cambio account | $RPC_E2E |"
-            echo '| Cleanup | eseguito con if: always() |'
+            echo "| Build dashboard | $DASHBOARD_BUILD |"
+            echo "| Browser E2E con Auth/PostgREST locali | $BROWSER |"
+            echo "| Cleanup stack e rete | $CLEANUP |"
           } >> "$GITHUB_STEP_SUMMARY"

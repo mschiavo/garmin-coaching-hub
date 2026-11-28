@@ -34,6 +34,7 @@ class PlanningE2ESafety(unittest.TestCase):
             "ubuntu-24.04", "python-version: '3.12.8'", "version: 3.4.0",
             "psycopg[binary]==3.2.6", "requests==2.32.3", "public.ecr.aws/supabase/postgres:17.12.0.002",
             "public.ecr.aws/supabase/gotrue:v2.198.0", "public.ecr.aws/supabase/postgrest:v16.6",
+            "supabase/migrations/0038_v42_coach_persistence.sql",
             "kong:2.8.1", "127.0.0.1", "python -m tools.local_supabase_planning_e2e",
         ):
             self.assertIn(pinned, self.workflow)
@@ -46,6 +47,8 @@ class PlanningE2ESafety(unittest.TestCase):
         self.assertNotRegex(self.workflow, r"\$\{\{\s*secrets\.")
         for forbidden in ("supabase link", "supabase db push", "supabase.co", "GARMIN_", "NAS_", "service_role"):
             self.assertNotIn(forbidden.lower(), self.workflow.lower())
+        self.assertIn("node-version: '22.13.1'", self.workflow)
+        self.assertIn("npm run test:integration", self.workflow)
 
     def test_cli_340_exact_registry_fallbacks_are_allowlisted(self):
         # Supabase CLI 3.4.0 resolves each upstream Dockerfile image through, in order,
@@ -96,10 +99,13 @@ class PlanningE2ESafety(unittest.TestCase):
             'API_URL_EXPECTED = "http://127.0.0.1:54331"', "DB_PORT_EXPECTED = 54332",
             'dsn.hostname != "127.0.0.1"', 'dsn.path != "/postgres"',
             'SELECT system_identifier::text FROM pg_catalog.pg_control_system()',
-            "fixture_sql(date.today(), False, database=\"postgres\", system_id=expected_id",
+            "fixture_sql(reference, False, database=\"postgres\", system_id=expected_id",
             '"supabase/migrations/0036_v41_planning.sql"',
             '"supabase/migrations/0037_v41_planning_rpc.sql"',
+            '"supabase/migrations/0038_v42_coach_persistence.sql"',
             '"/auth/v1/logout"', '"planning_update_cycle_v1"', '"planning_get_cycle_v1"',
+            "ThreadPoolExecutor(max_workers=2)",
+            "Doppio click concorrente sulla decisione non idempotente",
         ):
             self.assertIn(safe_check, self.harness)
         self.assertNotIn("supabase.co", self.harness)

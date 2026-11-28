@@ -7,8 +7,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test:load": "node --test tests/training-load.test.mjs",
-    "test:analytics": "node --test tests/analytics.test.mjs tests/data-api.test.mjs tests/goals.test.mjs tests/coaching.test.mjs",
+    "test:load": "node --experimental-strip-types --test tests/training-load.test.mjs",
+    "test:analytics": "node --experimental-strip-types --test tests/analytics.test.mjs tests/data-api.test.mjs tests/goals.test.mjs tests/coaching.test.mjs tests/planning.test.mjs",
     "test:charts": "playwright test",
     "test:integration": "playwright test --config=playwright.integration.config.ts"
   },

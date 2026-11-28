@@ -49,7 +49,7 @@ test('offline Coach workspace renders maintain, modify and abstain scenarios wit
   await expect(page.getByRole('region', { name: 'Prima e dopo della seduta' })).toContainText('PRIMA');
   await expect(page.getByRole('region', { name: 'Prima e dopo della seduta' })).toContainText('DOPO · PROPOSTA');
   await expect(page.getByRole('region', { name: 'Prima e dopo della seduta' })).toContainText('hard');
-  await expect(page.getByRole('region', { name: 'Prima e dopo della seduta' })).toContainText('easy');
+  await expect(page.getByRole('region', { name: 'Prima e dopo della seduta' })).toContainText('unspecified');
   if (!isMobile) {
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: path.join(output, 'coach-modify-desktop-1440x900.png'), fullPage: false, animations: 'disabled' });

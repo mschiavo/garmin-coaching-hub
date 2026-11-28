@@ -4,6 +4,7 @@ Run only on four empty, disposable databases on an isolated loopback PostgreSQL
 cluster. This module is intentionally not auto-discovered by the V3 SQL suite.
 """
 from pathlib import Path
+from datetime import timedelta
 import os
 import re
 import unittest
@@ -22,6 +23,7 @@ ATOMIC_DB = "gch_v41_planning_atomic"
 RESTORE_DB = "gch_v41_planning_restore"
 MIGRATION = ROOT / "supabase/migrations/0036_v41_planning.sql"
 RPC_MIGRATION = ROOT / "supabase/migrations/0037_v41_planning_rpc.sql"
+V42_MIGRATION = ROOT / "supabase/migrations/0038_v42_coach_persistence.sql"
 SYNTHETIC_ACTIVITY = 9007199254800123
 DENIED = "00000000-0000-0000-0000-000000000002"
 
@@ -74,6 +76,7 @@ class PlanningSchema(unittest.TestCase):
                 if database != ATOMIC_DB:
                     apply(conn, MIGRATION.relative_to(ROOT).as_posix())
                     apply(conn, RPC_MIGRATION.relative_to(ROOT).as_posix())
+                    apply(conn, V42_MIGRATION.relative_to(ROOT).as_posix())
 
         # Force an error before COMMIT and prove the migration is atomic on a
         # separate disposable database with the same 0035 baseline.
@@ -107,6 +110,23 @@ class PlanningSchema(unittest.TestCase):
                 raise AssertionError("Failed RPC migration left API state behind")
             if conn.execute("SELECT to_regprocedure('public.planning_create_cycle_v1(text,date,date,text,text)')").fetchone()[0] is not None:
                 raise AssertionError("Failed RPC migration left functions behind")
+            apply(conn, RPC_MIGRATION.relative_to(ROOT).as_posix())
+            source_v42 = V42_MIGRATION.read_text(encoding="utf-8")
+            broken_v42 = source_v42.replace("COMMIT;", "SELECT 1/0; COMMIT;")
+            if broken_v42 == source_v42:
+                raise AssertionError("V4.2 atomicity injection point missing")
+            try:
+                conn.execute(broken_v42)
+            except errors.DivisionByZero:
+                pass
+            else:
+                raise AssertionError("Injected V4.2 migration failure was not raised")
+            conn.execute("ROLLBACK")
+            if conn.execute("SELECT to_regclass('planning_private.coach_decisions')").fetchone()[0] is not None:
+                raise AssertionError("Failed V4.2 migration left decision table behind")
+            if conn.execute("SELECT to_regprocedure('public.planning_link_activity_v1(uuid,text,text,boolean)')").fetchone()[0] is not None:
+                raise AssertionError("Failed V4.2 migration left RPCs behind")
+            apply(conn, V42_MIGRATION.relative_to(ROOT).as_posix())
 
     def cycle(self, conn, start="2026-01-05", end="2026-02-01", timezone="Europe/Rome"):
         return conn.execute("""
@@ -130,7 +150,7 @@ class PlanningSchema(unittest.TestCase):
                     WHERE table_schema='planning_private'
                 """).fetchall()}
                 self.assertEqual(names, {"plan_cycles", "plan_weeks", "planned_sessions", "training_goals",
-                                         "goal_milestones", "session_activity_links", "plan_change_events", "api_state"})
+                                         "goal_milestones", "session_activity_links", "plan_change_events", "api_state", "coach_decisions"})
                 self.assertFalse(conn.execute("SELECT has_schema_privilege('authenticated','planning_private','USAGE')").fetchone()[0])
                 self.assertFalse(conn.execute("SELECT has_schema_privilege('anon','planning_private','USAGE')").fetchone()[0])
                 secured = conn.execute("""
@@ -139,7 +159,7 @@ class PlanningSchema(unittest.TestCase):
                     WHERE n.nspname='planning_private' AND c.relkind='r'
                       AND c.relrowsecurity AND c.relforcerowsecurity
                 """).fetchone()[0]
-                self.assertEqual(secured, 8)
+                self.assertEqual(secured, 9)
         with connect(UPGRADE_DB) as conn:
             self.assertEqual(conn.execute("SELECT raw_data->>'synthetic' FROM coaching.garmin_activities WHERE activity_id=%s",
                                           (SYNTHETIC_ACTIVITY,)).fetchone()[0], "true")
@@ -283,6 +303,8 @@ class PlanningRPC(unittest.TestCase):
                 "planning_update_cycle_v1", "planning_cancel_cycle_v1", "planning_list_sessions_v1",
                 "planning_get_session_v1", "planning_create_session_v1", "planning_update_session_v1",
                 "planning_reschedule_session_v1", "planning_set_session_status_v1",
+                "planning_list_activity_links_v1", "planning_link_activity_v1", "planning_unlink_activity_v1",
+                "planning_record_coach_decision_v1", "planning_list_coach_decisions_v1",
             }
             names = {row[0] for row in conn.execute("""
                 SELECT p.proname FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
@@ -292,6 +314,10 @@ class PlanningRPC(unittest.TestCase):
             self.assertFalse(conn.execute("SELECT has_schema_privilege('authenticated','planning_private','USAGE')").fetchone()[0])
             self.assertFalse(conn.execute("SELECT has_function_privilege('anon','public.planning_list_cycles_v1(text,date,date,integer,text)','EXECUTE')").fetchone()[0])
             self.assertTrue(conn.execute("SELECT has_function_privilege('authenticated','public.planning_list_cycles_v1(text,date,date,integer,text)','EXECUTE')").fetchone()[0])
+            self.assertTrue(conn.execute("SELECT has_function_privilege('authenticated','public.planning_link_activity_v1(uuid,text,text,boolean)','EXECUTE')").fetchone()[0])
+            self.assertFalse(conn.execute("SELECT has_function_privilege('anon','public.planning_link_activity_v1(uuid,text,text,boolean)','EXECUTE')").fetchone()[0])
+            self.assertTrue(conn.execute("SELECT has_function_privilege('authenticated','public.planning_record_coach_decision_v1(text,uuid,text,uuid,text,text,text,text,date,date,text,jsonb)','EXECUTE')").fetchone()[0])
+            self.assertFalse(conn.execute("SELECT has_function_privilege('anon','public.planning_record_coach_decision_v1(text,uuid,text,uuid,text,text,text,text,date,date,text,jsonb)','EXECUTE')").fetchone()[0])
             with self.assertRaises(errors.InsufficientPrivilege):
                 conn.execute("SET ROLE anon")
                 conn.execute("SELECT public.planning_list_cycles_v1()")
@@ -416,6 +442,128 @@ class PlanningRPC(unittest.TestCase):
                 conn.execute("DELETE FROM planning_private.plan_change_events WHERE entity_id=%s", (cycle_id,))
             self.assertEqual(conn.execute("SELECT count(*) FROM planning_private.plan_change_events WHERE entity_id=%s", (cycle_id,)).fetchone()[0], 2)
 
+    def test_v42_manual_links_and_append_only_idempotent_decisions(self):
+        with connect(UPGRADE_DB) as conn:
+            current_day = conn.execute("SELECT CURRENT_DATE").fetchone()[0]
+            previous_day = current_day - timedelta(days=1)
+            activity_id = 9007199254800200
+            conn.execute("INSERT INTO coaching.garmin_activities(activity_id,activity_date,raw_data) VALUES (%s,%s,'{}'::jsonb)",
+                         (activity_id, previous_day))
+            self.login_as(conn, ALLOWED)
+            cycle = conn.execute("SELECT public.planning_create_cycle_v1('V4.2 decision test',%s,%s,'UTC','draft')",
+                                 (current_day - timedelta(days=7), current_day + timedelta(days=7))).fetchone()[0]["cycle"]
+            cycle_id = cycle["id"]
+            first = conn.execute("SELECT public.planning_create_session_v1(%s,'running','easy','Manual-link target',%s,%s,0,NULL,NULL,NULL,NULL)",
+                                 (previous_day, cycle_id, previous_day - timedelta(days=previous_day.weekday()))).fetchone()[0]["session"]
+            second = conn.execute("SELECT public.planning_create_session_v1(%s,'running','easy','Second link target',%s,%s,1,NULL,NULL,NULL,NULL)",
+                                  (previous_day, cycle_id, previous_day - timedelta(days=previous_day.weekday()))).fetchone()[0]["session"]
+            snapshot = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
+            with self.assertRaises(errors.InvalidParameterValue):
+                conn.execute("SELECT public.planning_link_activity_v1(%s,%s,%s,false)", (first["id"], str(activity_id), str(snapshot)))
+            linked = conn.execute("SELECT public.planning_link_activity_v1(%s,%s,%s,true)",
+                                  (first["id"], str(activity_id), str(snapshot))).fetchone()[0]["link"]
+            self.assertEqual(linked["activity_id"], str(activity_id), "bigint id must remain decimal text")
+            with self.assertRaises(errors.UniqueViolation):
+                conn.execute("SELECT public.planning_link_activity_v1(%s,%s,%s,true)",
+                             (second["id"], str(activity_id), linked["revision"]))
+            with self.assertRaises(errors.SerializationFailure):
+                conn.execute("SELECT public.planning_unlink_activity_v1(%s,%s)", (linked["id"], str(snapshot)))
+            after_link = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
+            conn.execute("SELECT public.planning_unlink_activity_v1(%s,%s)", (linked["id"], str(after_link)))
+
+            archive_revision = conn.execute("SELECT revision FROM coaching.intelligence_state WHERE singleton").fetchone()[0]
+            api_revision = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
+            reference_date = conn.execute("SELECT CURRENT_DATE").fetchone()[0]
+            decision_args = (f"gch-coach-rules/0.1.0:abstain:insufficient-plan:{cycle_id}", cycle_id,
+                             cycle["revision"], None, None, str(api_revision), str(archive_revision),
+                             "gch-coach-rules/0.1.0", reference_date, reference_date + timedelta(days=7),
+                             "rejected", None)
+            call = "SELECT public.planning_record_coach_decision_v1(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)"
+            first_decision = conn.execute(call, decision_args).fetchone()[0]
+            second_decision = conn.execute(call, decision_args).fetchone()[0]
+            self.assertEqual(first_decision["decision_id"], second_decision["decision_id"])
+            self.assertTrue(second_decision["idempotent"], "double click returns the existing durable decision")
+            self.assertEqual(conn.execute("SELECT count(*) FROM planning_private.coach_decisions WHERE proposal_id=%s",
+                                          (decision_args[0],)).fetchone()[0], 1)
+            revision_after_decision = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
+            decision_page = conn.execute("SELECT public.planning_list_coach_decisions_v1(100,NULL,%s)",
+                                         (str(revision_after_decision),)).fetchone()[0]
+            self.assertEqual(len(decision_page["rows"]), 1)
+
+            conn.execute("SELECT pg_catalog.set_config('request.jwt.claim.sub',%s,false)", (DENIED,))
+            with self.assertRaises(errors.InsufficientPrivilege):
+                conn.execute("SELECT public.planning_list_coach_decisions_v1()")
+            conn.execute("RESET ROLE")
+            for statement in (
+                "UPDATE planning_private.coach_decisions SET decision='approved' WHERE id=%s",
+                "DELETE FROM planning_private.coach_decisions WHERE id=%s",
+            ):
+                with self.assertRaises(errors.ObjectNotInPrerequisiteState):
+                    conn.execute(statement, (first_decision["decision_id"],))
+            with self.assertRaises(errors.ObjectNotInPrerequisiteState):
+                conn.execute("TRUNCATE planning_private.coach_decisions")
+
+            # Exercise a concrete approved change with complete synthetic archive
+            # evidence. Activity rows are inserted before coverage attestations,
+            # mirroring the authoritative reconcile order used by V3.4.1.
+            conn.execute(
+                "INSERT INTO coaching.garmin_activities(activity_id,activity_date,raw_data) VALUES (%s,%s,'{}'::jsonb)",
+                (9007199254800300, current_day - timedelta(days=7)),
+            )
+            for covered_day, state, count, quality in (
+                (current_day - timedelta(days=7), "success_with_data", 1, "validated"),
+                (current_day - timedelta(days=4), "success_empty", 0, "source_empty"),
+            ):
+                conn.execute("""INSERT INTO coaching.import_coverage
+                    (day,source,attempt_state,attempted_at,evidence,succeeded_at,item_count,quality,
+                     reconciliation,observed_count,missing_count)
+                    VALUES (%s,'activities',%s,clock_timestamp(),%s,clock_timestamp(),%s,%s,'verified',%s,0)""",
+                    (covered_day, state, state, count, quality, count))
+            login_as = getattr(self, "login_as")
+            login_as(conn, ALLOWED)
+            week_start_a = current_day - timedelta(days=7 + (current_day - timedelta(days=7)).weekday())
+            week_start_b = current_day - timedelta(days=4 + (current_day - timedelta(days=4)).weekday())
+            first_miss = conn.execute(
+                "SELECT public.planning_create_session_v1(%s,'running','easy','Covered session A',%s,%s,10,NULL,NULL,NULL,NULL)",
+                (current_day - timedelta(days=7), cycle_id, week_start_a),
+            ).fetchone()[0]["session"]
+            second_miss = conn.execute(
+                "SELECT public.planning_create_session_v1(%s,'running','easy','Covered session B',%s,%s,11,NULL,NULL,NULL,NULL)",
+                (current_day - timedelta(days=4), cycle_id, week_start_b),
+            ).fetchone()[0]["session"]
+            quality_date = current_day + timedelta(days=2)
+            quality_week = quality_date - timedelta(days=quality_date.weekday())
+            quality_session = conn.execute(
+                "SELECT public.planning_create_session_v1(%s,'running','quality','Quality target',%s,%s,12,NULL,NULL,NULL,NULL)",
+                (quality_date, cycle_id, quality_week),
+            ).fetchone()[0]["session"]
+            expected_api = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
+            archive_revision = conn.execute("SELECT revision FROM coaching.intelligence_state WHERE singleton").fetchone()[0]
+            approve_args = (
+                f"gch-coach-rules/0.1.0:modify:{quality_session['id']}:{quality_date}", cycle_id,
+                cycle["revision"], quality_session["id"], quality_session["revision"], str(expected_api),
+                str(archive_revision), "gch-coach-rules/0.1.0", current_day,
+                current_day + timedelta(days=7), "approved",
+                '{"session_type":"easy","title":"Quality target · versione facile proposta"}',
+            )
+            approve_sql = "SELECT public.planning_record_coach_decision_v1(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)"
+            approved = conn.execute(approve_sql, approve_args).fetchone()[0]
+            approved_again = conn.execute(approve_sql, approve_args).fetchone()[0]
+            self.assertTrue(approved["applied"])
+            self.assertTrue(approved_again["idempotent"])
+            self.assertEqual(approved["decision_id"], approved_again["decision_id"])
+            resulting_session = conn.execute("SELECT planning_private.session_json(%s)", (quality_session["id"],)).fetchone()[0]
+            self.assertEqual(resulting_session["session_type"], "easy")
+            self.assertEqual(resulting_session["title"], "Quality target · versione facile proposta")
+            audit = conn.execute("SELECT session_type_before,session_type_after,session_title_before,session_title_after FROM planning_private.coach_decisions WHERE id=%s",
+                                 (approved["decision_id"],)).fetchone()
+            self.assertEqual(audit, ("quality", "easy", "Quality target", "Quality target · versione facile proposta"))
+            changed_payload = approve_args[:-1] + ('{"session_type":"easy","title":"different title"}',)
+            with self.assertRaises(errors.UniqueViolation):
+                conn.execute(approve_sql, changed_payload)
+            self.assertEqual(conn.execute("SELECT count(*) FROM planning_private.coach_decisions WHERE proposal_id=%s",
+                                          (approve_args[0],)).fetchone()[0], 1)
+
 
 class PlanningRestore(unittest.TestCase):
     """Run only after the workflow restores the synthetic custom-format dump."""
@@ -431,7 +579,7 @@ class PlanningRestore(unittest.TestCase):
             """).fetchall()}
             self.assertEqual(restored_tables, source_tables)
             self.assertEqual(restored_tables, {"plan_cycles", "plan_weeks", "planned_sessions", "training_goals",
-                                               "goal_milestones", "session_activity_links", "plan_change_events", "api_state"})
+                                               "goal_milestones", "session_activity_links", "plan_change_events", "api_state", "coach_decisions"})
 
             def constraints(conn):
                 return conn.execute("""
@@ -475,6 +623,7 @@ class PlanningRestore(unittest.TestCase):
 
             self.assertEqual(row_counts(restored), row_counts(source))
             self.assertGreater(row_counts(restored)["plan_cycles"], 0)
+            self.assertGreater(row_counts(restored)["coach_decisions"], 0)
             source_activity = source.execute(
                 "SELECT activity_date, raw_data FROM coaching.garmin_activities WHERE activity_id=%s",
                 (SYNTHETIC_ACTIVITY,),
@@ -491,7 +640,7 @@ class PlanningRestore(unittest.TestCase):
                 WHERE n.nspname='planning_private' AND c.relkind='r'
                   AND c.relrowsecurity AND c.relforcerowsecurity
             """).fetchone()[0]
-            self.assertEqual(secured, 8)
+            self.assertEqual(secured, 9)
             self.assertFalse(restored.execute(
                 "SELECT has_schema_privilege('authenticated','planning_private','USAGE')"
             ).fetchone()[0])

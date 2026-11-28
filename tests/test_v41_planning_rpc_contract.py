@@ -6,6 +6,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATION = ROOT / "supabase/migrations/0037_v41_planning_rpc.sql"
+V42_MIGRATION = ROOT / "supabase/migrations/0038_v42_coach_persistence.sql"
 
 
 class PlanningRPCCatalog(unittest.TestCase):
@@ -49,6 +50,42 @@ class PlanningRPCCatalog(unittest.TestCase):
         self.assertIn("REVOKE ALL ON TABLE planning_private.api_state FROM PUBLIC, anon, authenticated", self.sql)
         self.assertNotRegex(self.sql, r"(?i)GRANT\s+[^;]+\s+ON\s+(TABLE|ALL TABLES)\s+planning_private")
         self.assertNotRegex(self.sql, r"(?i)GRANT\s+[^;]+\s+TO\s+(PUBLIC|anon|authenticated)[^;]*\b(ALL|TABLES)\b")
+
+    def test_v42_link_and_decision_rpcs_are_allowlisted_revisioned_and_append_only(self):
+        sql = V42_MIGRATION.read_text(encoding="utf-8")
+        expected = {
+            "planning_list_activity_links_v1", "planning_link_activity_v1", "planning_unlink_activity_v1",
+            "planning_record_coach_decision_v1", "planning_list_coach_decisions_v1",
+        }
+        actual = set(re.findall(r"(?mi)^CREATE FUNCTION public\.(planning_[a-z_]+_v1)\(", sql))
+        self.assertEqual(actual, expected)
+        for name in expected:
+            self.assertIn(f"REVOKE ALL ON FUNCTION public.{name}", sql)
+            self.assertIn(f"GRANT EXECUTE ON FUNCTION public.{name}", sql)
+            definition = re.search(rf"(?mis)^CREATE FUNCTION public\.{name}\(.*?\nEND \$\$;", sql)
+            self.assertIsNotNone(definition, name)
+            self.assertRegex(definition.group(0), r"LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''")
+            self.assertIn("planning_private.require_allowed_user()", definition.group(0))
+        self.assertIn("CREATE TABLE planning_private.coach_decisions", sql)
+        self.assertIn("UNIQUE (actor_id, proposal_id)", sql)
+        self.assertIn("BEFORE TRUNCATE ON planning_private.coach_decisions", sql)
+        self.assertIn("FOR EACH STATEMENT EXECUTE FUNCTION planning_private.reject_coach_decision_mutation()", sql)
+        self.assertIn("p_expected_revision", sql)
+        self.assertIn("ERRCODE = '40001'", sql)
+        self.assertIn("p_confirm IS DISTINCT FROM true", sql)
+        self.assertIn("p_activity_id::bigint", sql)
+        self.assertNotRegex(sql, r"(?i)GRANT\s+[^;]+\s+ON\s+(TABLE|ALL TABLES)\s+planning_private")
+
+    def test_concurrent_decision_retry_is_idempotent_and_audits_exact_changes(self):
+        sql = V42_MIGRATION.read_text(encoding="utf-8")
+        lock = sql.index("SELECT revision INTO api_revision FROM planning_private.api_state WHERE singleton FOR UPDATE")
+        retry_lookup = sql.index("SELECT * INTO existing FROM planning_private.coach_decisions", lock)
+        stale_check = sql.index("IF api_revision::text <> p_expected_api_revision", lock)
+        self.assertLess(lock, retry_lookup)
+        self.assertLess(retry_lookup, stale_check)
+        for column in ("session_type_before", "session_type_after", "session_title_before", "session_title_after"):
+            self.assertIn(column, sql)
+        self.assertIn("existing.session_title_after IS DISTINCT FROM p_change->>'title'", sql)
 
 
 if __name__ == "__main__":

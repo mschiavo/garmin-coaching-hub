@@ -2,13 +2,13 @@ import {defineConfig} from '@playwright/test';
 
 const url = process.env.VITE_SUPABASE_URL;
 const key = process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
-if (url !== 'http://127.0.0.1:54321' || !key) {
+if (url !== 'http://127.0.0.1:54331' || !key) {
   throw new Error('Refusing non-local Supabase integration target');
 }
 
 export default defineConfig({
   testDir: './tests',
-  testMatch: '**/supabase.integration.spec.ts',
+  testMatch: ['**/supabase.integration.spec.ts', '**/planning.integration.spec.ts'],
   timeout: 90000,
   workers: 1,
   reporter: 'line',

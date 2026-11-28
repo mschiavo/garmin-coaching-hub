@@ -12,6 +12,7 @@ on:
       - supabase/migrations/0035_staging_reliability.sql
       - supabase/migrations/0036_v41_planning.sql
       - supabase/migrations/0037_v41_planning_rpc.sql
+      - supabase/migrations/0038_v42_coach_persistence.sql
       - tests/sql/auth_stub.sql
       - tests/sql/v41_planning_contract.py
       - tests/test_v41_sql_workflow.py

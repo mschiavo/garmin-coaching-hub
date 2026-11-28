@@ -1,0 +1,95 @@
+import { assessTraining, type CoachingInput, type TrainingAssessment } from './coaching.ts';
+import type { Archive } from '../dataApi.ts';
+import type { ActivityLink, Cycle, Session } from '../planning/client.ts';
+
+export type PlanningAssessmentResult =
+  | { status: 'ready'; input: CoachingInput; assessment: TrainingAssessment; limitations: string[] }
+  | { status: 'abstain'; reason: string; limitations: string[] };
+
+const dayWithin = (day: string, period: { start: string; end: string } | null | undefined) => !!period && period.start <= day && period.end >= day;
+const canonicalId = (id: string | number) => {
+  const value = String(id);
+  return /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n ? value : null;
+};
+
+function verifiedCoverage(archive: Archive, day: string): boolean {
+  const metadata = archive.metadata;
+  if (!metadata || metadata.api_version !== 2 || metadata.schema_version !== 34 || metadata.reliability_version !== 1 ||
+      !dayWithin(day, archive.requested) || !dayWithin(day, archive.acquired)) return false;
+  const row = archive.coverage.find(item => item.date === day && item.source === 'activities');
+  if (!row || row.evidence !== row.attempt_state || !['success_with_data', 'success_empty'].includes(row.evidence ?? '') ||
+      !row.succeeded_at || row.reconciliation !== 'verified' || row.item_count == null ||
+      row.observed_count !== row.item_count || row.missing_count !== 0) return false;
+  const observed = archive.activities.filter(activity => activity.date === day).length;
+  return row.item_count === observed;
+}
+
+const kindMap: Record<string, 'easy' | 'quality' | 'long' | 'cross_training' | 'rest'> = {
+  easy: 'easy', quality: 'quality', long: 'long', cross_training: 'cross_training', rest: 'rest',
+};
+
+export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links: ActivityLink[], archive: Archive | null, referenceDate: string): PlanningAssessmentResult {
+  const limitations = [
+    'Nessun obiettivo gara o target di allenamento è assunto se non è persistito e fornito da un contratto API.',
+    'La copertura è considerata verificata solo con metadati API V2 reliability e conteggi riconciliati per la giornata.',
+    'Durata, intensità e tipologia non presenti nei campi Planning restano non specificate.',
+    'Una proposta può essere applicata solo attraverso la validazione atomica e la revisione globale della RPC.',
+  ];
+  if (!archive?.metadata || archive.metadata.api_version !== 2 || archive.metadata.schema_version !== 34 || archive.metadata.reliability_version !== 1) {
+    return { status: 'abstain', reason: 'Metadati dell’archivio Garmin non sufficienti per una valutazione attendibile.', limitations };
+  }
+  const activityById = new Map<string, (typeof archive.activities)[number]>();
+  for (const activity of archive.activities) {
+    const id = canonicalId(activity.id);
+    if (!id || activityById.has(id)) return { status: 'abstain', reason: 'Identificativi attività ambigui o non validi; il coach si astiene.', limitations };
+    activityById.set(id, activity);
+  }
+  const linkByActivity = new Map<string, string>();
+  for (const link of links) {
+    const activityId = canonicalId(link.activity_id);
+    if (!activityId || linkByActivity.has(activityId) || !sessions.some(session => session.id === link.session_id)) {
+      return { status: 'abstain', reason: 'Associazioni Planning incoerenti; ricarica il piano prima dell’analisi.', limitations };
+    }
+    if (!activityById.has(activityId)) return { status: 'abstain', reason: 'Un’attività collegata non è presente nell’archivio caricato; la valutazione si astiene.', limitations };
+    linkByActivity.set(activityId, link.session_id);
+  }
+  const workouts = [];
+  for (const session of sessions) {
+    const kind = kindMap[session.session_type.toLowerCase()];
+    if (!kind) return { status: 'abstain', reason: `La tipologia “${session.session_type}” non ha una mappatura coach verificata; nessun valore viene dedotto.`, limitations };
+    workouts.push({
+      id: session.id, date: session.session_date, title: session.title, kind,
+      durationMinutes: session.target_duration_s == null ? null : Number(session.target_duration_s) / 60,
+      intensity: 'unspecified' as const,
+      status: session.status === 'completed' ? 'completed' as const : session.status === 'cancelled' ? 'cancelled' as const : session.status === 'skipped' ? 'skipped' as const : 'planned' as const,
+    });
+  }
+  const activities = archive.activities.map(activity => ({
+    ...activity,
+    id: canonicalId(activity.id)!,
+    plannedWorkoutId: linkByActivity.get(canonicalId(activity.id)!) ?? null,
+    provenance: 'Garmin archive RPC V2 · associazione manuale Planning',
+  }));
+  const coverage = archive.coverage.filter(row => row.source === 'activities').map(row => ({
+    date: row.date,
+    status: verifiedCoverage(archive, row.date) ? 'available' as const : row.reconciliation === 'conflict' ? 'invalid' as const : 'partial' as const,
+    source: 'Garmin archive RPC V2 · activity coverage',
+    reason: verifiedCoverage(archive, row.date) ? undefined : 'Copertura assente, parziale o non riconciliata.',
+  }));
+  const input: CoachingInput = {
+    goal: null,
+    cycle: { id: cycle.id, start: cycle.start_date, end: cycle.end_date, provenance: 'Planning persistente RPC V1' },
+    workouts, activities, daily: archive.daily, coverage, referenceDate,
+  };
+  return { status: 'ready', input, assessment: assessTraining(input), limitations };
+}
+
+export function applicableSessionChange(result: PlanningAssessmentResult) {
+  if (result.status !== 'ready') return null;
+  const proposal = result.assessment.proposals.find(item => item.decision === 'modify' && item.change);
+  if (!proposal?.change || proposal.change.before.kind !== 'quality' || proposal.change.after.kind !== 'easy' ||
+      proposal.change.before.id !== proposal.change.after.id || proposal.change.before.date !== proposal.change.after.date ||
+      proposal.change.before.title + ' · versione facile proposta' !== proposal.change.after.title ||
+      proposal.change.after.title.length > 160) return null;
+  return { proposal, sessionId: proposal.change.before.id, sessionType: 'easy' as const, title: proposal.change.after.title };
+}

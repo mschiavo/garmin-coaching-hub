@@ -364,6 +364,50 @@
 .v4-preview-header h1 { font-size: 21px; }
 .v4-preview-header > small { max-width: 450px; }
 .v4-home-content, .v4-preview-content { max-width: 1720px; margin: 0 auto; padding: 14px 26px 28px; }
+
+/* V4.2 authenticated Planning workspace: intentionally compact, data-first UI. */
+.planning-live { display: grid; gap: 16px; max-width: 1440px; margin: 0 auto; padding: 0 26px 32px; color: var(--text-primary); }
+.planning-live__head, .planning-live__notice, .planning-live__link-form, .planning-live__decision, .planning-live__sessions article,
+.planning-live__sessions article > label, .planning-live__link { display: flex; align-items: center; gap: 12px; }
+.planning-live__head { justify-content: space-between; }
+.planning-live__head h2 { margin: 2px 0 4px; font-size: 22px; }
+.planning-live__head p, .planning-live__panel > p, .planning-live__panel .panel-head p { color: var(--text-secondary); }
+.planning-live__notice { margin: 0; padding: 12px 14px; border: 1px solid var(--border-subtle); border-radius: 12px; color: var(--text-secondary); background: var(--surface-elevated); font-size: 13px; }
+.planning-live__notice svg { flex: none; color: var(--state-success); }
+.planning-live__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.planning-live__panel { min-width: 0; padding: 18px; }
+.planning-live__panel h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 13px; font-size: 17px; }
+.planning-live__form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.planning-live__form label, .planning-live__select, .planning-live__link-form label { display: grid; gap: 5px; color: var(--text-secondary); font-size: 12px; }
+.planning-live__form input, .planning-live__form select, .planning-live__select select, .planning-live__link-form select { min-width: 0; min-height: 40px; border: 1px solid var(--border-subtle); border-radius: 9px; padding: 0 10px; color: var(--text-primary); background: var(--surface-elevated); }
+.planning-live__form button { align-self: end; min-height: 40px; }
+.planning-live__select { margin-top: 14px; }
+.planning-live__sessions { display: grid; gap: 8px; }
+.planning-live__sessions article { align-items: flex-start; flex-wrap: wrap; justify-content: space-between; border: 1px solid var(--border-subtle); border-radius: 10px; padding: 11px; }
+.planning-live__sessions article.is-selected { border-color: var(--accent-primary); }
+.planning-live__sessions article > label { min-width: 220px; align-items: flex-start; }
+.planning-live__sessions article > label span { display: grid; gap: 4px; }
+.planning-live__sessions small, .planning-live__evidence small { display: block; color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
+.planning-live__link { color: var(--accent-primary); font-size: 12px; }
+.planning-live__link-form { align-items: end; flex-wrap: wrap; }
+.planning-live__link-form label { flex: 1 1 300px; }
+.planning-live__coach .panel-head { align-items: center; }
+.planning-live__proposal, .planning-live__abstain { border-left: 3px solid var(--accent-primary); padding: 2px 0 2px 13px; }
+.planning-live__abstain { border-left-color: var(--state-warning); }
+.planning-live__proposal p, .planning-live__abstain p { color: var(--text-secondary); line-height: 1.55; }
+.planning-live__evidence-list { display: grid; gap: 7px; margin: 12px 0; padding: 0; list-style: none; }
+.planning-live__evidence-list li { display: grid; gap: 3px; border-top: 1px solid var(--border-subtle); padding: 8px 0 0; }
+.planning-live__evidence-list li > span { color: var(--text-secondary); line-height: 1.45; }
+.planning-live__evidence-list small { color: var(--text-secondary); overflow-wrap: anywhere; }
+.planning-live__evidence { display: grid; gap: 5px; margin-top: 14px; border-top: 1px solid var(--border-subtle); padding-top: 12px; }
+.planning-live__evidence h4 { margin: 0; }
+.planning-live__evidence p { margin: 0 0 3px; color: var(--text-secondary); font-size: 13px; }
+.planning-live__decision { margin-top: 14px; flex-wrap: wrap; }
+.planning-live__decision small { flex-basis: 100%; color: var(--text-secondary); }
+.planning-live__decision-row { border-bottom: 1px solid var(--border-subtle); padding: 8px 0; overflow-wrap: anywhere; color: var(--text-secondary); font-size: 13px; }
+.planning-live__success { color: var(--state-success); }
+@media (max-width: 820px) { .planning-live { padding: 0 18px 26px; } .planning-live__grid { grid-template-columns: 1fr; } }
+@media (max-width: 540px) { .planning-live { padding: 0 12px 24px; } .planning-live__head { align-items: flex-start; } .planning-live__form { grid-template-columns: 1fr; } .planning-live__panel { padding: 14px; } }
 .v4-dashboard { gap: 11px; }
 .v4-dashboard-kpis { gap: 11px; }
 .v4-dashboard .v4-metric-card { min-height: 102px; padding: 8px 11px; border-radius: 13px; }

@@ -35,7 +35,7 @@ test('proposes one conservative future change after repeated verified deviations
   assert.equal(proposal.decision, 'modify');
   assert.equal(proposal.change.before.id, 'future-quality');
   assert.equal(proposal.change.before.intensity, 'hard');
-  assert.equal(proposal.change.after.intensity, 'easy');
+  assert.equal(proposal.change.after.intensity, 'unspecified');
   assert.equal(proposal.change.after.date, proposal.change.before.date);
   assert.deepEqual(first, second, 'same inputs produce byte-equivalent decision data');
   assert.equal(proposal.id, `${COACHING_RULESET_VERSION}:modify:future-quality:2026-11-30`);
@@ -58,14 +58,16 @@ test('does not infer a plan association from matching dates alone', () => {
   assert.match(result.limitations[1], /plannedWorkoutId/);
 });
 
-test('rejects duplicate conflicting plan identifiers and dangling or date-conflicting activity links', () => {
+test('rejects duplicate conflicting plan identifiers and dangling or skipped-session links', () => {
   const duplicate = assessTraining({ ...base, workouts: [workouts[0], { ...workouts[0], title: 'Different' }] });
   assert.equal(duplicate.proposals[0].decision, 'abstain');
   assert.equal(duplicate.status, 'invalid');
   const dangling = assessTraining({ ...base, activities: [activity('dangling', '2026-11-23', 'missing')] });
   assert.equal(dangling.proposals[0].reason_codes[0], 'INPUT_INVALID_OR_CONFLICTING');
   const mismatch = assessTraining({ ...base, activities: [activity('mismatch', '2026-11-24', 'easy-1')] });
-  assert.equal(mismatch.status, 'invalid');
+  assert.notEqual(mismatch.status, 'invalid', 'a manually confirmed association can cross a civil date boundary');
+  const skipped = assessTraining({ ...base, workouts: [{ ...workouts[0], status: 'skipped' }, workouts[1], workouts[2]], activities: [activity('skipped-link', '2026-11-23', 'easy-1')] });
+  assert.equal(skipped.status, 'invalid');
 });
 
 test('duplicate activities for one planned session remain uncertain; no automatic completion count', () => {
