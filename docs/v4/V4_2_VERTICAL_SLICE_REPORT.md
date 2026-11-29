@@ -101,3 +101,11 @@ Procedura successiva: dopo autorizzazione alla pubblicazione del commit, un push
 ## Git e sicurezza operativa
 
 Modifiche limitate al worktree V4 e al branch autorizzato. Nessuna modifica alla V3.4.1 o a `main`; nessun push, merge, deploy, run remota, accesso a Supabase Cloud, Garmin reale o NAS. Il commit locale e lo stato finale del worktree sono riportati nel messaggio di consegna dopo la creazione del commit.
+
+## Correzione diagnostica Gate V4.2 (2026-11-29)
+
+Il test SQL `test_v42_manual_links_and_append_only_idempotent_decisions` eseguiva alcune query amministrative su `planning_private.api_state`, `coaching.intelligence_state` e `planning_private.coach_decisions` mentre la connessione era ancora `SET ROLE authenticated`. Il `permission denied for schema planning_private` osservato nel Gate SQL è quindi coerente con il modello deny-by-default: è stato corretto il test ripristinando esplicitamente il ruolo amministrativo effimero per fixture e ispezioni, e riapplicando `login_as(ALLOWED)` prima di ogni RPC. Non sono cambiati grant o migration.
+
+Per la chiamata RPC anonima, il precedente controllo esigeva soltanto `HTTP 401` e SQLSTATE `42501`, e nel log non stampava i valori osservati. La diagnostica ora registra esclusivamente status, codice d'errore filtrato e booleano `private_data_returned`; non stampa body o header. La [tabella ufficiale PostgREST 16](https://docs.postgrest.org/en/v16/references/errors.html) documenta `42501` come 401 senza JWT e 403 con JWT; il test accetta entrambi. Accetta inoltre `404/PGRST202` come funzione non presente nello schema cache per il ruolo anonimo, ma la successiva chiamata autenticata allo stesso RPC deve riuscire, impedendo di mascherare una funzione mancante. Ogni 2xx resta fallimento, anche con risposta vuota; payload con risultati privati è sempre fallimento.
+
+Nuove regressioni locali coprono il classificatore HTTP, l'assenza di output del body e l'uso del ruolo amministrativo per ogni SQL diretto agli schemi privati/archivio nel test Gate B. Queste correzioni statiche non equivalgono a una nuova esecuzione PostgreSQL o Supabase: il gate resta aperto fino ai workflow effimeri aggiornati.

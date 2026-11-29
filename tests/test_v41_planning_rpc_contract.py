@@ -1,5 +1,6 @@
 """Static invariants for the additive V4.1 RPC migration."""
 from pathlib import Path
+import ast
 import re
 import unittest
 
@@ -86,6 +87,44 @@ class PlanningRPCCatalog(unittest.TestCase):
         for column in ("session_type_before", "session_type_after", "session_title_before", "session_title_after"):
             self.assertIn(column, sql)
         self.assertIn("existing.session_title_after IS DISTINCT FROM p_change->>'title'", sql)
+
+    def test_v42_sql_test_uses_admin_role_only_for_private_and_archive_inspection(self):
+        source = (ROOT / "tests/sql/v41_planning_contract.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                      and node.name == "test_v42_manual_links_and_append_only_idempotent_decisions")
+        calls = []
+        for node in ast.walk(method):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Attribute) and node.func.attr in ("admin_as", "login_as"):
+                calls.append((node.lineno, node.func.attr, None))
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "execute" and node.args:
+                query = node.args[0]
+                if isinstance(query, ast.Constant) and isinstance(query.value, str):
+                    calls.append((node.lineno, "sql", query.value.lower()))
+        role = "admin"
+        for line, kind, query in sorted(calls):
+            if kind == "admin_as":
+                role = "admin"
+            elif kind == "login_as":
+                role = "authenticated"
+            elif query and re.search(r"\b(planning_private|coaching)\.", query):
+                self.assertEqual(role, "admin", f"direct private/archive SQL at line {line} must use admin role")
+        self.assertIn("def admin_as(conn)", source)
+
+    def test_anonymous_rpc_diagnostic_is_sanitized_and_rejects_success(self):
+        source = (ROOT / "tools/local_supabase_planning_e2e.py").read_text(encoding="utf-8")
+        classifier = (ROOT / "tools/planning_anon_rpc.py").read_text(encoding="utf-8")
+        self.assertIn("anonymous_rpc_result(anonymous)", source)
+        self.assertIn("status={anonymous_status} error_code={anonymous_code} private_data_returned=", source)
+        self.assertNotIn("anonymous.text()", source)
+        self.assertNotIn("anonymous.content", source)
+        self.assertNotIn("Authorization", source[source.index("anonymous_rpc_result(anonymous)"):
+                                                     source.index("allowed_token = _login")])
+        self.assertIn("status in (401, 403) and error_code == \"42501\"", classifier)
+        self.assertIn("status == 404 and error_code == \"PGRST202\"", classifier)
+        self.assertIn("denied and not private_data_returned", classifier)
 
 
 if __name__ == "__main__":

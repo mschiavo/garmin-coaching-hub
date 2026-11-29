@@ -17,6 +17,7 @@ from psycopg.conninfo import make_conninfo
 import requests
 
 from tools.local_supabase_e2e import LocalTargetError, read_cli_env
+from tools.planning_anon_rpc import anonymous_rpc_result
 from tools.staging_fixture import fixture_sql
 
 
@@ -132,8 +133,11 @@ def run() -> None:
             conn.execute("INSERT INTO dashboard_private.allowed_users(user_id) VALUES (%s)", (accounts[0],))
 
         anonymous = _rpc(http, base, key, "planning_list_cycles_v1", {})
-        if anonymous.status_code != 401 or anonymous.json().get("code") != "42501":
-            raise LocalTargetError("RPC Planning accessibile senza sessione")
+        anonymous_denied, anonymous_code, private_data = anonymous_rpc_result(anonymous)
+        anonymous_status = anonymous.status_code if isinstance(anonymous.status_code, int) else "invalid"
+        print(f"category=anonymous_rpc_check status={anonymous_status} error_code={anonymous_code} private_data_returned={str(private_data).lower()}")
+        if not anonymous_denied:
+            raise LocalTargetError("Risposta RPC anonima fuori dal contratto di diniego")
 
         allowed_token = _login(http, base, key, allowed_email, allowed_password)
         cycle_response = _rpc(http, base, key, "planning_create_cycle_v1", {

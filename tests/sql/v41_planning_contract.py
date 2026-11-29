@@ -296,6 +296,12 @@ class PlanningRPC(unittest.TestCase):
         conn.execute("SET ROLE authenticated")
         conn.execute("SELECT pg_catalog.set_config('request.jwt.claim.sub',%s,false)", (user_id,))
 
+    @staticmethod
+    def admin_as(conn):
+        """Restore the ephemeral administrative connection for fixture/inspection SQL."""
+        conn.execute("RESET ROLE")
+        conn.execute("SELECT pg_catalog.set_config('request.jwt.claim.sub','',false)")
+
     def test_rpc_acl_and_private_schema_are_closed(self):
         with connect(FRESH_DB) as conn:
             expected = {
@@ -457,7 +463,9 @@ class PlanningRPC(unittest.TestCase):
                                  (previous_day, cycle_id, previous_day - timedelta(days=previous_day.weekday()))).fetchone()[0]["session"]
             second = conn.execute("SELECT public.planning_create_session_v1(%s,'running','easy','Second link target',%s,%s,1,NULL,NULL,NULL,NULL)",
                                   (previous_day, cycle_id, previous_day - timedelta(days=previous_day.weekday()))).fetchone()[0]["session"]
+            self.admin_as(conn)
             snapshot = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
+            self.login_as(conn, ALLOWED)
             with self.assertRaises(errors.InvalidParameterValue):
                 conn.execute("SELECT public.planning_link_activity_v1(%s,%s,%s,false)", (first["id"], str(activity_id), str(snapshot)))
             linked = conn.execute("SELECT public.planning_link_activity_v1(%s,%s,%s,true)",
@@ -468,12 +476,16 @@ class PlanningRPC(unittest.TestCase):
                              (second["id"], str(activity_id), linked["revision"]))
             with self.assertRaises(errors.SerializationFailure):
                 conn.execute("SELECT public.planning_unlink_activity_v1(%s,%s)", (linked["id"], str(snapshot)))
+            self.admin_as(conn)
             after_link = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
+            self.login_as(conn, ALLOWED)
             conn.execute("SELECT public.planning_unlink_activity_v1(%s,%s)", (linked["id"], str(after_link)))
 
+            self.admin_as(conn)
             archive_revision = conn.execute("SELECT revision FROM coaching.intelligence_state WHERE singleton").fetchone()[0]
             api_revision = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
             reference_date = conn.execute("SELECT CURRENT_DATE").fetchone()[0]
+            self.login_as(conn, ALLOWED)
             decision_args = (f"gch-coach-rules/0.1.0:abstain:insufficient-plan:{cycle_id}", cycle_id,
                              cycle["revision"], None, None, str(api_revision), str(archive_revision),
                              "gch-coach-rules/0.1.0", reference_date, reference_date + timedelta(days=7),
@@ -483,9 +495,11 @@ class PlanningRPC(unittest.TestCase):
             second_decision = conn.execute(call, decision_args).fetchone()[0]
             self.assertEqual(first_decision["decision_id"], second_decision["decision_id"])
             self.assertTrue(second_decision["idempotent"], "double click returns the existing durable decision")
+            self.admin_as(conn)
             self.assertEqual(conn.execute("SELECT count(*) FROM planning_private.coach_decisions WHERE proposal_id=%s",
                                           (decision_args[0],)).fetchone()[0], 1)
             revision_after_decision = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
+            self.login_as(conn, ALLOWED)
             decision_page = conn.execute("SELECT public.planning_list_coach_decisions_v1(100,NULL,%s)",
                                          (str(revision_after_decision),)).fetchone()[0]
             self.assertEqual(len(decision_page["rows"]), 1)
@@ -493,7 +507,7 @@ class PlanningRPC(unittest.TestCase):
             conn.execute("SELECT pg_catalog.set_config('request.jwt.claim.sub',%s,false)", (DENIED,))
             with self.assertRaises(errors.InsufficientPrivilege):
                 conn.execute("SELECT public.planning_list_coach_decisions_v1()")
-            conn.execute("RESET ROLE")
+            self.admin_as(conn)
             for statement in (
                 "UPDATE planning_private.coach_decisions SET decision='approved' WHERE id=%s",
                 "DELETE FROM planning_private.coach_decisions WHERE id=%s",
@@ -537,8 +551,10 @@ class PlanningRPC(unittest.TestCase):
                 "SELECT public.planning_create_session_v1(%s,'running','quality','Quality target',%s,%s,12,NULL,NULL,NULL,NULL)",
                 (quality_date, cycle_id, quality_week),
             ).fetchone()[0]["session"]
+            self.admin_as(conn)
             expected_api = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
             archive_revision = conn.execute("SELECT revision FROM coaching.intelligence_state WHERE singleton").fetchone()[0]
+            self.login_as(conn, ALLOWED)
             approve_args = (
                 f"gch-coach-rules/0.1.0:modify:{quality_session['id']}:{quality_date}", cycle_id,
                 cycle["revision"], quality_session["id"], quality_session["revision"], str(expected_api),
@@ -552,15 +568,18 @@ class PlanningRPC(unittest.TestCase):
             self.assertTrue(approved["applied"])
             self.assertTrue(approved_again["idempotent"])
             self.assertEqual(approved["decision_id"], approved_again["decision_id"])
+            self.admin_as(conn)
             resulting_session = conn.execute("SELECT planning_private.session_json(%s)", (quality_session["id"],)).fetchone()[0]
             self.assertEqual(resulting_session["session_type"], "easy")
             self.assertEqual(resulting_session["title"], "Quality target · versione facile proposta")
             audit = conn.execute("SELECT session_type_before,session_type_after,session_title_before,session_title_after FROM planning_private.coach_decisions WHERE id=%s",
                                  (approved["decision_id"],)).fetchone()
             self.assertEqual(audit, ("quality", "easy", "Quality target", "Quality target · versione facile proposta"))
+            self.login_as(conn, ALLOWED)
             changed_payload = approve_args[:-1] + ('{"session_type":"easy","title":"different title"}',)
             with self.assertRaises(errors.UniqueViolation):
                 conn.execute(approve_sql, changed_payload)
+            self.admin_as(conn)
             self.assertEqual(conn.execute("SELECT count(*) FROM planning_private.coach_decisions WHERE proposal_id=%s",
                                           (approve_args[0],)).fetchone()[0], 1)
 
