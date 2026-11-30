@@ -88,6 +88,22 @@ class PlanningRPCCatalog(unittest.TestCase):
             self.assertIn(column, sql)
         self.assertIn("existing.session_title_after IS DISTINCT FROM p_change->>'title'", sql)
 
+    def test_v42_change_payload_is_validated_before_idempotency_lookups(self):
+        sql = V42_MIGRATION.read_text(encoding="utf-8")
+        self.assertNotIn("jsonb_object_length", sql)
+        self.assertEqual(sql.count("FROM pg_catalog.jsonb_object_keys(p_change)"), 1)
+        self.assertIn("p_change IS NULL OR pg_catalog.jsonb_typeof(p_change) IS DISTINCT FROM 'object'", sql)
+        self.assertIn("IF change_key_count <> 2 THEN", sql)
+        function = sql[sql.index("CREATE FUNCTION public.planning_record_coach_decision_v1("):
+                      sql.index("CREATE FUNCTION public.planning_list_coach_decisions_v1(")]
+        shape_check = function.index("FROM pg_catalog.jsonb_object_keys(p_change)")
+        first_lookup = function.index("SELECT * INTO existing FROM planning_private.coach_decisions")
+        self.assertLess(shape_check, first_lookup)
+        sql_test = (ROOT / "tests/sql/v41_planning_contract.py").read_text(encoding="utf-8")
+        self.assertIn("approve_args[:-1] + (None,)", sql_test)
+        self.assertIn('approve_args[:-1] + ("[]",)', sql_test)
+        self.assertIn("stale_decision_args", sql_test)
+
     def test_v42_sql_test_uses_admin_role_only_for_private_and_archive_inspection(self):
         source = (ROOT / "tests/sql/v41_planning_contract.py").read_text(encoding="utf-8")
         tree = ast.parse(source)

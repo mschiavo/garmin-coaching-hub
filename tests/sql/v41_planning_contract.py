@@ -568,12 +568,29 @@ class PlanningRPC(unittest.TestCase):
                 '{"session_type":"easy","title":"Quality target · versione facile proposta"}',
             )
             approve_sql = "SELECT public.planning_record_coach_decision_v1(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)"
+            with self.assertRaises(errors.InvalidParameterValue):
+                conn.execute(approve_sql, approve_args[:-1] + (None,))
+            with self.assertRaises(errors.InvalidParameterValue):
+                conn.execute(approve_sql, approve_args[:-1] + ("null",))
+            with self.assertRaises(errors.InvalidParameterValue):
+                conn.execute(approve_sql, approve_args[:-1] + ("[]",))
+            with self.assertRaises(errors.InvalidParameterValue):
+                conn.execute(approve_sql, approve_args[:-1] + ('{"session_type":"easy","title":"x","extra":true}',))
+            self.admin_as(conn)
+            self.assertEqual(conn.execute("SELECT count(*) FROM planning_private.coach_decisions WHERE proposal_id=%s",
+                                          (approve_args[0],)).fetchone()[0], 0)
+            self.login_as(conn, ALLOWED)
             approved = conn.execute(approve_sql, approve_args).fetchone()[0]
             approved_again = conn.execute(approve_sql, approve_args).fetchone()[0]
             self.assertTrue(approved["applied"])
             self.assertTrue(approved_again["idempotent"])
             self.assertEqual(approved["decision_id"], approved_again["decision_id"])
+            stale_decision_args = (f"gch-coach-rules/0.1.0:abstain:stale:{cycle_id}",) + decision_args[1:]
+            with self.assertRaises(errors.SerializationFailure):
+                conn.execute(call, stale_decision_args)
             self.admin_as(conn)
+            self.assertEqual(conn.execute("SELECT count(*) FROM planning_private.coach_decisions WHERE proposal_id=%s",
+                                          (stale_decision_args[0],)).fetchone()[0], 0)
             resulting_session = conn.execute("SELECT planning_private.session_json(%s)", (quality_session["id"],)).fetchone()[0]
             self.assertEqual(resulting_session["session_type"], "easy")
             self.assertEqual(resulting_session["title"], "Quality target · versione facile proposta")

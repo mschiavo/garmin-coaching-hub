@@ -188,6 +188,7 @@ DECLARE subject uuid; cycle_row planning_private.plan_cycles%ROWTYPE;
   existing planning_private.coach_decisions%ROWTYPE; decision_row planning_private.coach_decisions%ROWTYPE;
   verified_misses integer := 0; changed planning_private.planned_sessions%ROWTYPE;
   expected_api_revision_value bigint; expected_archive_revision_value bigint;
+  change_key_count integer;
 BEGIN
   subject := planning_private.require_allowed_user();
   IF p_proposal_id IS NULL OR pg_catalog.length(p_proposal_id) NOT BETWEEN 1 AND 200
@@ -207,6 +208,17 @@ BEGIN
     RAISE EXCEPTION 'Invalid coach decision' USING ERRCODE = '22023';
   END IF;
 
+  IF p_decision = 'approved' THEN
+    IF p_change IS NULL OR pg_catalog.jsonb_typeof(p_change) IS DISTINCT FROM 'object' THEN
+      RAISE EXCEPTION 'Invalid coach change' USING ERRCODE = '22023';
+    END IF;
+    SELECT pg_catalog.count(*)::integer INTO change_key_count
+      FROM pg_catalog.jsonb_object_keys(p_change);
+    IF change_key_count <> 2 THEN
+      RAISE EXCEPTION 'Invalid coach change' USING ERRCODE = '22023';
+    END IF;
+  END IF;
+
   SELECT * INTO existing FROM planning_private.coach_decisions
     WHERE actor_id = subject AND proposal_id = p_proposal_id;
   IF FOUND THEN
@@ -218,9 +230,7 @@ BEGIN
        OR existing.archive_revision::text <> p_archive_revision
        OR existing.reference_date <> p_reference_date OR existing.valid_until <> p_valid_until
        OR (p_decision = 'approved' AND (
-         p_change IS NULL OR pg_catalog.jsonb_typeof(p_change) <> 'object'
-         OR pg_catalog.jsonb_object_length(p_change) <> 2
-         OR existing.session_type_after IS DISTINCT FROM p_change->>'session_type'
+         existing.session_type_after IS DISTINCT FROM p_change->>'session_type'
          OR existing.session_title_after IS DISTINCT FROM p_change->>'title')) THEN
       RAISE EXCEPTION 'Decision key already used' USING ERRCODE = '23505';
     END IF;
@@ -259,9 +269,7 @@ BEGIN
        OR existing.archive_revision::text <> p_archive_revision
        OR existing.reference_date <> p_reference_date OR existing.valid_until <> p_valid_until
        OR (p_decision = 'approved' AND (
-         p_change IS NULL OR pg_catalog.jsonb_typeof(p_change) <> 'object'
-         OR pg_catalog.jsonb_object_length(p_change) <> 2
-         OR existing.session_type_after IS DISTINCT FROM p_change->>'session_type'
+         existing.session_type_after IS DISTINCT FROM p_change->>'session_type'
          OR existing.session_title_after IS DISTINCT FROM p_change->>'title')) THEN
       RAISE EXCEPTION 'Decision key already used' USING ERRCODE = '23505';
     END IF;
@@ -297,8 +305,6 @@ BEGIN
        OR session_row.session_date < p_reference_date
        OR session_row.session_date > p_reference_date + 7
        OR p_proposal_id <> 'gch-coach-rules/0.1.0:modify:' || session_row.id::text || ':' || session_row.session_date::text
-       OR p_change IS NULL OR pg_catalog.jsonb_typeof(p_change) <> 'object'
-       OR pg_catalog.jsonb_object_length(p_change) <> 2
        OR p_change->>'session_type' IS DISTINCT FROM 'easy'
        OR p_change->>'title' IS DISTINCT FROM session_row.title || ' · versione facile proposta'
        OR pg_catalog.length(p_change->>'title') > 160 THEN
