@@ -18,6 +18,7 @@ import requests
 
 from tools.local_supabase_e2e import LocalTargetError, read_cli_env
 from tools.planning_anon_rpc import anonymous_rpc_result
+from tools.planning_decision_diagnostic import decision_replay_result
 from tools.staging_fixture import fixture_sql
 
 
@@ -299,12 +300,11 @@ def run() -> None:
             concurrent_results = [future.result(timeout=30) for future in
                                   (executor.submit(record_rejection), executor.submit(record_rejection))]
         repeated = _rpc(http, base, key, "planning_record_coach_decision_v1", decision_args, allowed_token)
-        decision_ids = [response.json().get("decision_id") if response.status_code == 200 else None
-                        for response in concurrent_results]
-        if (any(response.status_code != 200 for response in concurrent_results)
-                or not decision_ids[0] or decision_ids[0] != decision_ids[1]
-                or repeated.status_code != 200 or repeated.json().get("decision_id") != decision_ids[0]
-                or repeated.json().get("idempotent") is not True):
+        replay_ok, replay_diagnostic = decision_replay_result(
+            concurrent_results[0], concurrent_results[1], repeated
+        )
+        print(replay_diagnostic)
+        if not replay_ok:
             raise LocalTargetError("Doppio click concorrente sulla decisione non idempotente")
         decisions = _rpc(http, base, key, "planning_list_coach_decisions_v1", {
             "p_limit": 100, "p_after_id": None, "p_expected_revision": None,

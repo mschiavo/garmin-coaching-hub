@@ -113,6 +113,31 @@ class PlanningRPCCatalog(unittest.TestCase):
                 self.assertEqual(role, "admin", f"direct private/archive SQL at line {line} must use admin role")
         self.assertIn("def admin_as(conn)", source)
 
+    def test_v42_link_test_uses_global_api_revision_and_covers_real_concurrency(self):
+        source = (ROOT / "tests/sql/v41_planning_contract.py").read_text(encoding="utf-8")
+        self.assertIn('global_revision_after_link = linked_response["revision"]', source)
+        self.assertIn('(second["id"], str(activity_id), global_revision_after_link)', source)
+        self.assertIn('(linked["id"], global_revision_after_link)', source)
+        self.assertNotIn('(second["id"], str(activity_id), linked["revision"])', source)
+        self.assertIn("def test_v42_concurrent_decision_replay_is_single_append(self)", source)
+        self.assertIn("ready = Barrier(2)", source)
+        self.assertIn("ThreadPoolExecutor(max_workers=2)", source)
+        self.assertIn('sorted(result.get("idempotent") for result in results), [False, True]', source)
+
+    def test_concurrent_decision_diagnostic_is_redacted_and_fail_closed(self):
+        source = (ROOT / "tools/local_supabase_planning_e2e.py").read_text(encoding="utf-8")
+        helper = (ROOT / "tools/planning_decision_diagnostic.py").read_text(encoding="utf-8")
+        self.assertIn("decision_replay_result(", source)
+        self.assertIn("print(replay_diagnostic)", source)
+        self.assertIn("if not replay_ok:", source)
+        for safe_field in ("status_a=", "sqlstate_a=", "decision_id_a_present=", "ids_equal=",
+                           "retry_matches=", "retry_idempotent="):
+            self.assertIn(safe_field, helper)
+        self.assertNotIn("response.text", helper)
+        self.assertNotIn("Authorization", helper)
+        self.assertNotIn("access_token", helper)
+        self.assertIn("_SAFE_SQLSTATES", helper)
+
     def test_anonymous_rpc_diagnostic_is_sanitized_and_rejects_success(self):
         source = (ROOT / "tools/local_supabase_planning_e2e.py").read_text(encoding="utf-8")
         classifier = (ROOT / "tools/planning_anon_rpc.py").read_text(encoding="utf-8")

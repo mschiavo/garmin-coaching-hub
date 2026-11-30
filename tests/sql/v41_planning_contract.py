@@ -5,9 +5,12 @@ cluster. This module is intentionally not auto-discovered by the V3 SQL suite.
 """
 from pathlib import Path
 from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
+from threading import Barrier
 import unittest
+from uuid import uuid4
 
 import psycopg
 from psycopg import errors, sql
@@ -468,18 +471,20 @@ class PlanningRPC(unittest.TestCase):
             self.login_as(conn, ALLOWED)
             with self.assertRaises(errors.InvalidParameterValue):
                 conn.execute("SELECT public.planning_link_activity_v1(%s,%s,%s,false)", (first["id"], str(activity_id), str(snapshot)))
-            linked = conn.execute("SELECT public.planning_link_activity_v1(%s,%s,%s,true)",
-                                  (first["id"], str(activity_id), str(snapshot))).fetchone()[0]["link"]
+            linked_response = conn.execute("SELECT public.planning_link_activity_v1(%s,%s,%s,true)",
+                                           (first["id"], str(activity_id), str(snapshot))).fetchone()[0]
+            linked = linked_response["link"]
+            global_revision_after_link = linked_response["revision"]
             self.assertEqual(linked["activity_id"], str(activity_id), "bigint id must remain decimal text")
+            self.assertRegex(global_revision_after_link, r"^(0|[1-9][0-9]*)$")
+            self.assertRegex(linked["revision"], r"^[1-9][0-9]*$")
             with self.assertRaises(errors.UniqueViolation):
                 conn.execute("SELECT public.planning_link_activity_v1(%s,%s,%s,true)",
-                             (second["id"], str(activity_id), linked["revision"]))
+                             (second["id"], str(activity_id), global_revision_after_link))
             with self.assertRaises(errors.SerializationFailure):
                 conn.execute("SELECT public.planning_unlink_activity_v1(%s,%s)", (linked["id"], str(snapshot)))
-            self.admin_as(conn)
-            after_link = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
-            self.login_as(conn, ALLOWED)
-            conn.execute("SELECT public.planning_unlink_activity_v1(%s,%s)", (linked["id"], str(after_link)))
+            conn.execute("SELECT public.planning_unlink_activity_v1(%s,%s)",
+                         (linked["id"], global_revision_after_link))
 
             self.admin_as(conn)
             archive_revision = conn.execute("SELECT revision FROM coaching.intelligence_state WHERE singleton").fetchone()[0]
@@ -582,6 +587,47 @@ class PlanningRPC(unittest.TestCase):
             self.admin_as(conn)
             self.assertEqual(conn.execute("SELECT count(*) FROM planning_private.coach_decisions WHERE proposal_id=%s",
                                           (approve_args[0],)).fetchone()[0], 1)
+
+    def test_v42_concurrent_decision_replay_is_single_append(self):
+        """Two independent authenticated PostgreSQL sessions replay one proposal safely."""
+        with connect(UPGRADE_DB) as admin:
+            current_day = admin.execute("SELECT CURRENT_DATE").fetchone()[0]
+            self.login_as(admin, ALLOWED)
+            cycle = admin.execute(
+                "SELECT public.planning_create_cycle_v1('V4.2 concurrency test',%s,%s,'UTC','draft')",
+                (current_day - timedelta(days=7), current_day + timedelta(days=7)),
+            ).fetchone()[0]["cycle"]
+            cycle_id = cycle["id"]
+            self.admin_as(admin)
+            api_revision = admin.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
+            archive_revision = admin.execute("SELECT revision FROM coaching.intelligence_state WHERE singleton").fetchone()[0]
+
+        proposal_id = f"gch-coach-rules/0.1.0:abstain:concurrency-{uuid4().hex}"
+        args = (
+            proposal_id, cycle_id, cycle["revision"], None, None, str(api_revision), str(archive_revision),
+            "gch-coach-rules/0.1.0", current_day, current_day + timedelta(days=7), "rejected", None,
+        )
+        call = "SELECT public.planning_record_coach_decision_v1(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)"
+        ready = Barrier(2)
+
+        def record_concurrently():
+            with connect(UPGRADE_DB) as conn:
+                self.login_as(conn, ALLOWED)
+                ready.wait(timeout=15)
+                return conn.execute(call, args).fetchone()[0]
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(record_concurrently) for _ in range(2)]
+            results = [future.result(timeout=30) for future in futures]
+
+        self.assertTrue(all(isinstance(result.get("decision_id"), str) for result in results))
+        self.assertEqual(results[0]["decision_id"], results[1]["decision_id"])
+        self.assertEqual(sorted(result.get("idempotent") for result in results), [False, True])
+        with connect(UPGRADE_DB) as admin:
+            count = admin.execute(
+                "SELECT count(*) FROM planning_private.coach_decisions WHERE proposal_id=%s", (proposal_id,)
+            ).fetchone()[0]
+            self.assertEqual(count, 1)
 
 
 class PlanningRestore(unittest.TestCase):

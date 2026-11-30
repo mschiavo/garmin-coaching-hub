@@ -106,6 +106,7 @@ class PlanningE2ESafety(unittest.TestCase):
             '"/auth/v1/logout"', '"planning_update_cycle_v1"', '"planning_get_cycle_v1"',
             "ThreadPoolExecutor(max_workers=2)",
             "Doppio click concorrente sulla decisione non idempotente",
+            "decision_replay_result(", "print(replay_diagnostic)",
         ):
             self.assertIn(safe_check, self.harness)
         self.assertNotIn("supabase.co", self.harness)
