@@ -4,7 +4,15 @@
 
 Implementazione locale sul branch `feature/v4-visual-foundation`, a partire da `3e8293880fe58b762c4b11d27ecdeea66730ce6c`. La slice collega la dashboard autenticata alle RPC Planning V1, introduce le sole RPC incrementali necessarie per link manuali e decisioni coach, e lascia separate le preview offline.
 
-**Stato: implementazione locale pronta per collaudo effimero; gate PostgreSQL/Auth/PostgREST/browser integrato ancora aperto.** Non è stata avviata alcuna run remota.
+**Stato finale al 2026-12-01 — V4.2 validata.** Riferimento stabile `d98518837f5da519cc2d27dc0d273bfe2e527b12` su `feature/v4-visual-foundation`, identificato anche dal tag locale `v4.2-validated`. Il collaudo con dati Garmin autorizzati è una fase separata, descritta nel [piano staging](V4_3_STAGING_PLAN.md).
+
+| Gate GitHub | SHA verificato | Esito |
+|---|---|---|
+| [PostgreSQL contract 46616823927](https://github.com/mschiavo/garmin-coaching-hub/actions/runs/46616823927) | `98de2983e81b07c75ae3fa52a367f842c1b261eb` | Success |
+| [Supabase E2E 46616824222](https://github.com/mschiavo/garmin-coaching-hub/actions/runs/46616824222) | `98de2983e81b07c75ae3fa52a367f842c1b261eb` | Success |
+| [Community Edition Checks 46631968778](https://github.com/mschiavo/garmin-coaching-hub/actions/runs/46631968778) | `d98518837f5da519cc2d27dc0d273bfe2e527b12` | Success |
+
+Il diff fra i due SHA aggiunge due righe a `dashboard/tests/data-intelligence.spec.ts`. I gate SQL e Supabase attestano il primo SHA. Community Checks attesta lo SHA finale, che sincronizza la navigazione del test dopo il secondo login.
 
 ## Percorso funzionale implementato
 
@@ -50,7 +58,7 @@ Creato `supabase/migrations/0038_v42_coach_persistence.sql`; le migration valida
 - `tests/test_v41_planning_rpc_contract.py`, `tests/test_v41_planning_e2e_workflow.py`, `tests/test_v41_sql_workflow.py` — regressioni statiche delle nuove RPC e dei gate.
 - `docs/v4/V4_2_VERTICAL_SLICE_REPORT.md` — questo report.
 
-## Verifiche realmente eseguite
+## Verifiche della prima consegna (storico)
 
 | Controllo | Esito |
 |---|---|
@@ -70,17 +78,13 @@ Creato `supabase/migrations/0038_v42_coach_persistence.sql`; le migration valida
 
 Il primo tentativo locale della suite Playwright era stato avviato mentre un server Vite diagnostico occupava le porte previste; quel risultato è stato interrotto e non conteggiato. Dopo aver chiuso il server avviato da questa sessione, la suite completa è passata. La regressione Hook rilevata durante il debug è stata corretta e coperta dai test Auth browser, ora verdi.
 
-## Gate dinamici non eseguiti
+## Collaudo dinamico e metodo Docker
 
-In questo PC non sono disponibili Docker, `psql`, `pg_ctl`, `psycopg`, Actionlint o Gitleaks. Non sono stati installati servizi di sistema. Non sono quindi stati eseguiti:
-
-- Applicazione dinamica di 0038 su PostgreSQL effimero, fresh e upgrade.
-- Verifiche PostgreSQL effettive di ACL/RLS, FK, stale revision, atomicità e restore `pg_dump`/`pg_restore`.
-- Auth/PostgREST locale con due account sintetici.
-- E2E browser autenticato contro Supabase effimero, incluso il percorso completo di approvazione/rifiuto.
-- Actionlint e Gitleaks (non presenti localmente). I controlli statici Python e il parsing YAML sono passati.
-
-Di conseguenza **le RPC e la migration 0038 non sono dichiarate validate** e la slice non è dichiarata collaudata end-to-end. I workflow effimeri sono predisposti ma non avviati. Nessun segreto GitHub, endpoint cloud, Garmin reale o NAS è stato configurato o usato.
+- Host Windows con WSL 3.0.5, Docker Desktop 4.101.0 e Engine 29.10.1 (`desktop-linux`). Runner Ubuntu 24.04 per i gate Planning e Ubuntu 26.04 per replicare Community Checks sullo SHA finale. Python in ambienti virtuali 3.12.10 per SQL e 3.12.8 per Supabase Planning. Node 22.13.1 per Planning E2E e 22.23.5 per Community, con Chromium di Playwright 1.65.1.
+- Il runner riceveva un archivio del tree Git, verificato sui blob, senza configurazione locale o credenziali dell’host. Ha eseguito gli step dei workflow dal checkout corrispondente. Sul daemon Linux dedicato dentro Docker, le porte dei servizi erano sul loopback del runner e nessuna porta era pubblicata sull’host. Il tentativo diretto con Docker Desktop era stato fermato dalla guardia di binding prima del caricamento della fixture.
+- PostgreSQL `17.6` con quattro DB nuovi, password sintetica e identità cluster verificata. Superati i controlli statici, 14 test SQL e il test di restore custom-format. Verificati fresh, upgrade 0034–0038, rollback, ACL/RLS, replay concorrente e ripristino di dati e vincoli.
+- Supabase CLI `3.4.0`, fuso IANA disponibile nel runner, bridge dedicato e immagini fissate nei workflow. Verificati identità, allowlist, RPC anonima respinta, link bigint, replay concorrente con un’unica scrittura e 3 scenari browser reali locali. Superato anche il percorso legacy separato. Credenziali sintetiche passate privatamente fra gli step. Terminato il collaudo, rimossi container, volumi, reti e dump di test.
+- Sul tree finale, il timeout Community è stato riprodotto localmente ritardando la risposta Auth sintetica. Su Ubuntu 26.04 e fixture originale sono passate 10 esecuzioni mirate, cinque per progetto browser, poi la build, 53 test Node e 53 scenari Playwright con 5 skip preesistenti. Diagnosticati trace, screenshot ed error context nell’[artefatto 15470413226](https://github.com/mschiavo/garmin-coaching-hub/actions/runs/46616824025/artifacts/15470413226).
 
 ## Scenario riproducibile nel gate effimero
 
@@ -88,19 +92,17 @@ Il workflow `.github/workflows/v41-planning-sql-gate.yml` applica bootstrap/dash
 
 Il workflow `.github/workflows/v41-planning-rpc-e2e.yml` avvia Supabase CLI 3.4.0 sul runner effimero, verifica quattro container/versioni, rete dedicata, binding `127.0.0.1` e system identifier; installa le stesse migration; testa due account Auth sintetici, allowlist, CRUD, conflitti, link manuale bigint, unlink, decisione concorrente e cronologia; compila il frontend e lancia Playwright contro Auth/PostgREST reali locali. Il cleanup è in uno step `if: always()`; l’ambiente si elimina col runner.
 
-Procedura successiva: dopo autorizzazione alla pubblicazione del commit, un push al solo branch `feature/v4-visual-foundation` con questi file attiva i due gate tramite i trigger path già configurati. Questo report non ha eseguito push o `workflow_dispatch`.
-
 ## Trade-off e limiti
 
 - Il motore coach resta puro e deterministico; nessun automatico modifica il piano.
 - L’unica applicazione supportata in questa slice è la conversione di una seduta futura `quality` a `easy`, con suffisso titolo e revisione atomica. Se il proposal non è esattamente rappresentabile, il pulsante di approvazione resta disabilitato.
 - La decisione è vincolata alla revisione dell’archivio e alle evidenze di coverage; una nuova importazione o una revisione stale richiede analisi e decisione nuove.
-- Il client Planning paginato verifica snapshot API, ma le prove di concorrenza DB e dell’ordine dei lock restano da eseguire sul runner PostgreSQL.
+- Il client Planning paginato verifica la revisione dello snapshot. Il collaudo concorrente copre il replay della stessa proposta e la singola scrittura.
 - Le preview rimangono demo offline. Non sono state usate come sostituto del percorso autenticato.
 
 ## Git e sicurezza operativa
 
-Modifiche limitate al worktree V4 e al branch autorizzato. Nessuna modifica alla V3.4.1 o a `main`; nessun push, merge, deploy, run remota, accesso a Supabase Cloud, Garmin reale o NAS. Il commit locale e lo stato finale del worktree sono riportati nel messaggio di consegna dopo la creazione del commit.
+Il tag locale punta allo SHA stabile pubblicato. Il consolidamento aggiorna solo documentazione e riferimento locale. Nessun deploy o collegamento a Supabase reale, Garmin o NAS in questa fase.
 
 ## Correzione diagnostica Gate V4.2 (2026-11-29)
 
@@ -108,4 +110,13 @@ Il test SQL `test_v42_manual_links_and_append_only_idempotent_decisions` eseguiv
 
 Per la chiamata RPC anonima, il precedente controllo esigeva soltanto `HTTP 401` e SQLSTATE `42501`, e nel log non stampava i valori osservati. La diagnostica ora registra esclusivamente status, codice d'errore filtrato e booleano `private_data_returned`; non stampa body o header. La [tabella ufficiale PostgREST 16](https://docs.postgrest.org/en/v16/references/errors.html) documenta `42501` come 401 senza JWT e 403 con JWT; il test accetta entrambi. Accetta inoltre `404/PGRST202` come funzione non presente nello schema cache per il ruolo anonimo, ma la successiva chiamata autenticata allo stesso RPC deve riuscire, impedendo di mascherare una funzione mancante. Ogni 2xx resta fallimento, anche con risposta vuota; payload con risultati privati è sempre fallimento.
 
-Nuove regressioni locali coprono il classificatore HTTP, l'assenza di output del body e l'uso del ruolo amministrativo per ogni SQL diretto agli schemi privati/archivio nel test Gate B. Queste correzioni statiche non equivalgono a una nuova esecuzione PostgreSQL o Supabase: il gate resta aperto fino ai workflow effimeri aggiornati.
+Nuove regressioni locali coprono il classificatore HTTP, l'assenza di output del body e l'uso del ruolo amministrativo per ogni SQL diretto agli schemi privati/archivio nel test Gate B. Seguirono le esecuzioni dinamiche riportate nelle evidenze finali.
+
+## Correzioni emerse nel collaudo finale
+
+- Lo storico condiviso rendeva fragile il test SQL che assumeva una sola decisione totale. Il test confronta le righe precedenti e verifica un solo nuovo inserimento con lo stesso ID dopo il replay. Sistemati anche i casi di revisione globale del link e la validazione oggetto JSONB prima del replay.
+- La RPC di link salvava la riga ma ometteva `linked_at` dalla risposta, che il client validava. La risposta di scrittura coincide ora con la lettura. La RPC coach respinge `cycle_id` nullo e sedute non appartenenti al ciclo, comprese quelle senza ciclo.
+- Planning circoscrive i link alle sedute del ciclo selezionato. L’astensione ha una chiave per ciclo. Un conflitto di coverage fuori dalle sedute passate rimane parziale per l’analisi, mentre il conflitto pertinente blocca la proposta. I test browser usano la navigazione effettiva e selettori circoscritti allo stato e alla decisione.
+- Dopo il secondo login la suite Community poteva scegliere il controllo mobile prima del montaggio della dashboard desktop. Il commit finale attende il contenitore autenticato prima della scelta. Le asserzioni di isolamento, inclusa la risposta tardiva del primo account, sono rimaste invariate.
+
+Documenti per la revisione successiva: [audit](V4_3_FUNCTIONAL_AUDIT.md), [piano staging](V4_3_STAGING_PLAN.md), [proposta V4.3 e backlog](V4_3_COACH_CENTER_PROPOSAL.md).
