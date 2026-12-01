@@ -57,3 +57,19 @@ export function efficiencyChange(runs: EfficientRun[], lastWeek: string) {
     ? 100 * (current / baseline - 1) : null;
   return { recent: recent.length, previous: previous.length, change: Number.isFinite(change) ? change : null };
 }
+
+export function homogeneousEfficiency(runs: EfficientRun[], lastWeek: string) {
+  const groups = new Map<string, EfficientRun[]>();
+  for (const run of runs) {
+    if (run.cohort.distance === 0) continue;
+    const key = cohortKey(run.cohort);
+    const group = groups.get(key) ?? [];
+    group.push(run);
+    groups.set(key, group);
+  }
+  const ranked = [...groups].map(([key, group]) => ({key, runs: group, ...efficiencyChange(group, lastWeek)}))
+    .sort((a, b) => Number(b.change !== null) - Number(a.change !== null) ||
+      Math.min(b.recent, b.previous) - Math.min(a.recent, a.previous) ||
+      b.recent + b.previous - a.recent - a.previous || a.key.localeCompare(b.key));
+  return ranked[0] ?? {key: '', runs: [], recent: 0, previous: 0, change: null};
+}

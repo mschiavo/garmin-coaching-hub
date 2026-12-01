@@ -913,3 +913,12 @@
   .coach-before-after { grid-template-columns: 1fr; }
   .coach-before-after > span { transform: rotate(90deg); }
 }
+
+.coach-center__controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
+.coach-center__controls label { display: grid; gap: .25rem; min-width: 0; max-width: 100%; }
+.coach-center__controls select { max-width: 100%; }
+.coach-center__calendar { display: grid; gap: .6rem; }
+.coach-center__day { border-top: 1px solid var(--v4-border, currentColor); padding-top: .55rem; }
+.coach-center__day h4 { display: inline-block; margin: 0 .65rem 0 0; }
+.coach-center__day ul { margin-block: .3rem; padding-inline-start: 1.15rem; overflow-wrap: anywhere; }
+.coach-center__comparison { display: block; }

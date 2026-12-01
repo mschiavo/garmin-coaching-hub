@@ -21,9 +21,10 @@ const coverage = [
 async function setup(page: Page) {
   const state = { denied: false, deniedSecond: false, invalidCredentials: false, failPage: false, duplicate: false,
     conflict: false, logoutFails: false, pause: false, pauseAuth: false, legacy: 0, pending: 0,
-    authPending: 0, pages: 0, unexpected: [] as string[] };
+    authPending: 0, pausePlanning: false, planningPending: 0, pages: 0, unexpected: [] as string[] };
   let release = () => {};
   const wait = () => new Promise<void>(resolve => { release = resolve; });
+  let releasePlanning = () => {};
   let releaseAuth = () => {};
   const waitAuth = () => new Promise<void>(resolve => { releaseAuth = resolve; });
   await page.clock.setFixedTime(new Date('2024-03-04T23:30:00Z'));
@@ -57,6 +58,18 @@ async function setup(page: Page) {
         const args = route.request().postDataJSON();
         const auth = route.request().headers().authorization?.split('.')[1];
         const second = auth && JSON.parse(Buffer.from(auth, 'base64url').toString()).sub === 'second-user';
+        if (fn === 'planning_list_cycles_v1') {
+          if (state.deniedSecond && second) return route.fulfill({ status: 403, json: { code: '42501' } });
+          if (state.pausePlanning) {
+            state.pausePlanning = false;
+            state.planningPending++;
+            await new Promise<void>(resolve => { releasePlanning = resolve; });
+          }
+          return route.fulfill({json: {revision: '1', count: 1, has_more: false, next_cursor: null, rows: [{
+            id: 'a98e4552-8c7b-4bb5-9f0c-9aa3bf31c201', name: 'Ciclo privato sintetico',
+            start_date: '2024-02-26', end_date: '2024-03-10', timezone: 'Europe/Rome', status: 'draft', revision: '1',
+          }]}});
+        }
         const archiveActivities = second ? [] : activities;
         const archiveCoverage = second ? [] : state.conflict ? [
           { ...coverage[0], attempt_state: 'success_empty', evidence: 'success_empty', item_count: 0,
@@ -96,7 +109,7 @@ async function setup(page: Page) {
     state.unexpected.push(url.origin + url.pathname);
     return route.abort();
   });
-  return { state, resume: () => release(), resumeAuth: () => releaseAuth() };
+  return { state, resume: () => release(), resumeAuth: () => releaseAuth(), resumePlanning: () => releasePlanning() };
 }
 
 async function signIn(page: Page) {
@@ -348,5 +361,27 @@ test('conflict remains visible after retry and a second account never reads the 
   await expect(page.getByText(/Attività 0\/0/)).toBeVisible();
   resume();
   await expect(page.getByText(/Attività 2501\/2501/)).toHaveCount(0);
+  expect(state.unexpected).toEqual([]);
+});
+
+
+test('Coach discards a late Planning snapshot after a switch to an excluded account', async ({page}) => {
+  const {state, resumePlanning} = await setup(page);
+  await signIn(page);
+  state.pausePlanning = true;
+  state.deniedSecond = true;
+  try {
+    await navigateTo(page, 'coach');
+    await expect.poll(() => state.planningPending).toBe(1);
+    await page.getByRole('button', {name: 'Disconnetti'}).click();
+    await page.getByLabel('Email').fill('second@example.invalid');
+    await page.getByLabel('Password').fill('synthetic-password');
+    await page.getByRole('button', {name: /Accedi alla dashboard/}).click();
+    await expect(page.getByText('Accesso Planning negato.', {exact: true})).toBeVisible();
+  } finally {
+    resumePlanning();
+  }
+  await expect(page.getByText(/Ciclo privato sintetico/)).toHaveCount(0);
+  await expect(page.getByLabel('Ciclo Coach')).toHaveCount(0);
   expect(state.unexpected).toEqual([]);
 });

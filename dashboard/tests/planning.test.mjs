@@ -1,3 +1,5 @@
+import {coachCalendar, decisionBlockReason} from '../src/analytics/coachCenter.ts';
+import {efficiency, homogeneousEfficiency} from '../src/analytics/efficiency.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPlanningClient, PlanningError } from '../src/planning/client.ts';
@@ -85,4 +87,47 @@ test('only conflicts on past session dates invalidate the planning assessment', 
   assert.equal(relevant.status, 'ready');
   assert.equal(relevant.assessment.status, 'invalid');
   assert.equal(relevant.assessment.proposals[0].decision, 'abstain');
+});
+
+test('snapshot pagination rejects a missing final row and a repeated identifier', async () => {
+  const page = (rows, count, more) => ({data: {rows, count, revision: '1', has_more: more, next_cursor: more ? 'next' : null}, error: null});
+  for (const fetch of [
+    () => page([cycle], 2, false),
+    (_, args) => page([cycle], 2, args.p_cursor === null),
+  ]) {
+    await assert.rejects(createPlanningClient(fetch, signal()).listCycles(), error => error.kind === 'invalid');
+  }
+});
+
+test('Coach calendar classifies global links and keeps a verified absence distinct from a missing day', () => {
+  const snapshot = {cycles: [cycle], cycleId: cycle.id, revision: '2', sessions, links: [], globalLinks: [link], decisions: []};
+  snapshot.globalLinks = [{ ...link, session_id: 'other-cycle-session' }];
+  const calendar = coachCalendar(snapshot, archive([verifiedEmpty('2026-11-24')]), '2026-11-27', '2026-11-28');
+  assert.equal(calendar.next.id, sessions[2].id);
+  assert.equal(calendar.days.find(day => day.date === '2026-11-27').observed[0].association, 'Associata fuori da questo ciclo');
+  assert.equal(calendar.days.find(day => day.date === '2026-11-24').planned[0].state, 'Non associata · copertura verificata');
+  assert.equal(calendar.days.find(day => day.date === '2026-11-27').planned[0].state, 'Non valutabile');
+});
+
+test('Coach guards historical, ambiguous timezone, server date and shared precedent before any write', () => {
+  const proposal = {id: 'same-proposal', validUntil: '2026-12-05'};
+  const snapshot = {decisions: []};
+  const context = {proposal, cycle, snapshot, archive: archive(), timezone: cycle.timezone,
+    today: '2026-11-28', referenceDate: '2026-11-28', utcToday: '2026-11-27', unavailable: false};
+  assert.equal(decisionBlockReason(context), null);
+  assert.match(decisionBlockReason({...context, referenceDate: '2026-11-27'}), /sola lettura/);
+  assert.match(decisionBlockReason({...context, timezone: 'UTC'}), /Fusi/);
+  assert.match(decisionBlockReason({...context, utcToday: '2026-11-26'}), /contratto server/);
+  assert.match(decisionBlockReason({...context, unavailable: true}), /snapshot/);
+  snapshot.decisions.push({cycle_id: cycle.id, proposal_id: proposal.id});
+  assert.match(decisionBlockReason(context), /condivisa/);
+});
+
+test('Coach efficiency does not pool underpopulated cohorts', () => {
+  const rows = ['2026-11-01', '2026-11-02', '2026-11-03', '2026-10-04', '2026-10-05', '2026-10-06']
+    .map((date, index) => ({date, type: index % 3 === 0 ? 'trail_running' : 'running',
+      distance_m: 6000, duration_s: 2000, average_hr: 148}));
+  assert.equal(homogeneousEfficiency(efficiency(rows), '2026-11-02').change, null);
+  const runs = efficiency(rows.map(row => ({...row, type: 'running'})));
+  assert.equal(homogeneousEfficiency(runs, '2026-11-02').change, 0);
 });

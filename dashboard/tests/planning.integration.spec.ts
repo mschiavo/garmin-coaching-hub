@@ -19,6 +19,16 @@ async function openPlanning(page: Page) {
   await expect(page.getByRole('heading', {name: 'Piano e analisi coach'})).toBeVisible();
 }
 
+async function openCoach(page: Page) {
+  const navigation = page.getByRole('navigation', {name: 'Navigazione principale'});
+  const item = navigation.getByRole('button', {name: 'Coach', exact: true});
+  if (!(await item.isVisible())) await navigation.getByRole('button', {name: 'Apri altre sezioni'}).click();
+  await item.click();
+  const coach = page.getByRole('region', {name: 'Coach Center'});
+  await expect(coach.getByRole('heading', {name: 'Coach Center'})).toBeVisible();
+  return coach;
+}
+
 async function signIn(page: Page) {
   await page.goto('/');
   await page.getByLabel('Email').fill(email!);
@@ -70,8 +80,25 @@ test('authenticated Planning creates, reloads, links Garmin activity and applies
   await page.getByRole('button', {name: 'Analizza'}).click();
   await expect(page.getByText(/2 non associate con copertura verificata · 0 non valutabili/)).toBeVisible();
   await expect(page.getByRole('button', {name: 'Approva modifica'})).toBeEnabled();
-  await page.getByRole('button', {name: 'Approva modifica'}).click();
-  await expect(status).toContainText('Proposta approvata');
+  const coach = await openCoach(page);
+  await coach.getByLabel('Ciclo Coach').selectOption({label: `${cycleName} · ${start} — ${end}`});
+  await expect(coach.getByRole('heading', {name: 'Settimana ISO'})).toBeVisible();
+  await expect(coach.getByText(`Qualità futura ${id}`, {exact: true}).first()).toBeVisible();
+  await coach.getByLabel('Data del report').fill(localDay(-1));
+  await expect(coach.getByText('Report storico in sola lettura.', {exact: true})).toBeVisible();
+  await expect(coach.getByRole('button', {name: 'Rifiuta proposta'})).toBeDisabled();
+  await coach.getByRole('button', {name: 'Oggi', exact: true}).click();
+  await expect(coach.getByRole('button', {name: 'Approva modifica'})).toBeEnabled();
+  await page.screenshot({path: 'test-results/coach-center-desktop.png', fullPage: true});
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({width: 390, height: 844});
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.screenshot({path: 'test-results/coach-center-mobile.png', fullPage: true});
+  await page.setViewportSize(viewport);
+  page.once('dialog', dialog => dialog.accept());
+  await coach.getByRole('button', {name: 'Approva modifica'}).click();
+  await expect(coach.getByRole('status')).toContainText('Proposta approvata');
+  await coach.getByRole('button', {name: 'Apri Planning'}).click();
   const updatedTitle = `Qualità futura ${id} · versione facile proposta`;
   const updatedSession = page.getByRole('radio', {name: new RegExp(`${updatedTitle}.*easy`)});
   const approval = page.getByRole('article').filter({has: page.getByText('Approvata', {exact: true}), hasText: updatedTitle});
@@ -100,9 +127,13 @@ test('authenticated user can reject and reload a persisted abstention decision',
   await expect(page.getByText('Informazioni insufficienti', {exact: true})).toBeVisible();
   await expect(page.getByRole('button', {name: 'Approva modifica'})).toBeDisabled();
   await expect(page.getByRole('button', {name: 'Rifiuta proposta'})).toBeEnabled();
+  const coach = await openCoach(page);
+  await coach.getByLabel('Ciclo Coach').selectOption(cycleId);
   page.once('dialog', dialog => dialog.accept());
-  await page.getByRole('button', {name: 'Rifiuta proposta'}).click();
-  await expect(status).toContainText('Rifiuto registrato');
+  await coach.getByRole('button', {name: 'Rifiuta proposta'}).click();
+  await expect(coach.getByRole('status')).toContainText('Rifiuto registrato');
+  await expect(coach.getByText(/Esiste già una decisione condivisa/)).toBeVisible();
+  await expect(coach.getByRole('button', {name: 'Rifiuta proposta'})).toBeDisabled();
   const rejection = page.getByRole('article').filter({hasText: `gch-coach-rules/0.1.0:abstain:insufficient-plan:${cycleId}`});
   await expect(rejection.getByText('Rifiutata', {exact: true})).toBeVisible();
   await page.reload();

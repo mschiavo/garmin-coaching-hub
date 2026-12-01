@@ -1,4 +1,5 @@
 import { assessTraining, type CoachingInput, type CoverageEvidence, type TrainingAssessment } from './coaching.ts';
+import { reliability, type Reliability } from './coverage.ts';
 import type { Archive } from '../dataApi.ts';
 import type { ActivityLink, Cycle, Session } from '../planning/client.ts';
 
@@ -12,16 +13,16 @@ const canonicalId = (id: string | number) => {
   return /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n ? value : null;
 };
 
-function verifiedCoverage(archive: Archive, day: string): boolean {
-  const metadata = archive.metadata;
-  if (!metadata || metadata.api_version !== 2 || metadata.schema_version !== 34 || metadata.reliability_version !== 1 ||
-      !dayWithin(day, archive.requested) || !dayWithin(day, archive.acquired)) return false;
+export function planningDayEvidence(archive: Archive | null, day: string, today: string): {state: Reliability; reason: string} {
+  if (day > today) return {state: 'unknown', reason: 'Giornata futura'};
+  if (day === today) return {state: 'partial', reason: 'Giornata in corso'};
+  const capable = archive?.metadata?.reliability_version === 1;
+  if (!capable || !archive || !dayWithin(day, archive.requested) || !dayWithin(day, archive.acquired)) {
+    return {state: 'unknown', reason: 'Copertura V2 fuori dalla finestra del report o indisponibile'};
+  }
   const row = archive.coverage.find(item => item.date === day && item.source === 'activities');
-  if (!row || row.evidence !== row.attempt_state || !['success_with_data', 'success_empty'].includes(row.evidence ?? '') ||
-      !row.succeeded_at || row.reconciliation !== 'verified' || row.item_count == null ||
-      row.observed_count !== row.item_count || row.missing_count !== 0) return false;
   const observed = archive.activities.filter(activity => activity.date === day).length;
-  return row.item_count === observed;
+  return reliability(row, day, today, observed, capable);
 }
 
 const kindMap: Record<string, 'easy' | 'quality' | 'long' | 'cross_training' | 'rest'> = {
@@ -74,13 +75,14 @@ export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links
     .filter(workout => workout.date < referenceDate && workout.status !== 'skipped' && workout.status !== 'cancelled')
     .map(workout => workout.date));
   const coverage: CoverageEvidence[] = archive.coverage.filter(row => row.source === 'activities').map(row => {
-    const verified = verifiedCoverage(archive, row.date);
-    const relevantConflict = row.reconciliation === 'conflict' && pastSessionDates.has(row.date);
+    const evidence = planningDayEvidence(archive, row.date, referenceDate);
+    const verified = evidence.state === 'verified';
+    const relevantConflict = evidence.state === 'conflict' && pastSessionDates.has(row.date);
     return {
       date: row.date,
       status: verified ? 'available' : relevantConflict ? 'invalid' : 'partial',
       source: 'Garmin archive RPC V2 · activity coverage',
-      reason: verified ? undefined : 'Copertura assente, parziale o non riconciliata.',
+      reason: verified ? undefined : evidence.reason,
     };
   });
   const input: CoachingInput = {

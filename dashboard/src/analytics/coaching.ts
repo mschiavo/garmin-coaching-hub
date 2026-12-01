@@ -1,6 +1,6 @@
 import { advancedLoad } from './load.ts';
-import { efficiency, efficiencyChange } from './efficiency.ts';
-import { monday, shift, validDate, type ActivityRow, type DailyRow, type Period } from './dates.ts';
+import { efficiency, homogeneousEfficiency } from './efficiency.ts';
+import { lastCompleteWeek, shift, validDate, type ActivityRow, type DailyRow, type Period } from './dates.ts';
 import { recovery } from './recovery.ts';
 
 export const COACHING_RULESET_VERSION = 'gch-coach-rules/0.1.0';
@@ -112,7 +112,7 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
   };
   const load = advancedLoad(input.activities, week, covered, date);
   const runs = efficiency(input.activities);
-  const perf = validReference ? efficiencyChange(runs, monday(shift(date, -1))) : { recent: 0, previous: 0, change: null };
+  const perf = validReference ? homogeneousEfficiency(runs, lastCompleteWeek(date, date)) : { recent: 0, previous: 0, change: null };
   const perfStatus: EvidenceStatus = perf.change === null ? (perf.recent || perf.previous ? 'partial' : 'unknown') : 'available';
   const recoveryRows = recovery(input.daily, priorDays);
   const recoverySignals: RecoverySignal[] = recoveryRows.map(signal => ({

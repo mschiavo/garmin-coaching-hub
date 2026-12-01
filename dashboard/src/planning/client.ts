@@ -83,17 +83,32 @@ export function createPlanningClient(rpc: PlanningRpc, parentSignal: AbortSignal
     }
     return result.data;
   };
-  const allPages = async <T>(name: string, args: Record<string, unknown>, parse: (value: unknown) => Page<T>, cursorArgument = 'p_cursor'): Promise<Page<T>> => {
+  const allPages = async <T extends {id: string}>(name: string, args: Record<string, unknown>, parse: (value: unknown) => Page<T>, cursorArgument = 'p_cursor', limit = 100): Promise<Page<T>> => {
     let cursor: string | null = null;
     let snapshot: string | null = null;
     const rows: T[] = [];
-    let count = 0;
+    let count: number | null = null;
+    const ids = new Set<string>();
+    const cursors = new Set<string>();
     for (let n = 0; n < 1000; n++) {
-      const page = parse(await call(name, { ...args, p_limit: 100, [cursorArgument]: cursor }));
+      const page = parse(await call(name, { ...args, p_limit: limit, [cursorArgument]: cursor }));
       if (snapshot !== null && page.revision !== snapshot) throw new PlanningError('conflict', 'Il piano è cambiato durante la lettura. Ricaricalo.');
-      snapshot = page.revision; count = page.count; rows.push(...page.rows);
+      if ((count !== null && count !== page.count) ||
+          page.rows.some(row => {
+            if (ids.has(row.id)) return true;
+            ids.add(row.id);
+            return false;
+          })) {
+        throw new PlanningError('invalid', 'Paginazione Planning non valida.');
+      }
+      snapshot = page.revision;
+      count = page.count;
+      rows.push(...page.rows);
+      if (rows.length > count || page.has_more !== (rows.length < count) ||
+          (!page.has_more && page.next_cursor !== null)) throw new PlanningError('invalid', 'Paginazione Planning incompleta.');
       if (!page.has_more) return { revision: page.revision, count, has_more: false, next_cursor: null, rows };
-      if (!page.next_cursor || page.next_cursor === cursor) throw new PlanningError('invalid', 'Paginazione Planning non valida.');
+      if (!page.rows.length || !page.next_cursor || cursors.has(page.next_cursor)) throw new PlanningError('invalid', 'Paginazione Planning non valida.');
+      cursors.add(page.next_cursor);
       cursor = page.next_cursor;
     }
     throw new PlanningError('invalid', 'Risposta Planning troppo ampia.');
@@ -109,17 +124,9 @@ export function createPlanningClient(rpc: PlanningRpc, parentSignal: AbortSignal
     listSessions: (args: Record<string, unknown> = {}) => allPages('planning_list_sessions_v1', args, value => parsePage(value, parseSession)),
     createCycle: async (args: Record<string, unknown>) => { const r = record(await call('planning_create_cycle_v1', args)); if (!revision(r.revision)) throw new PlanningError('invalid', 'Risposta Planning non valida.'); return { revision: r.revision, cycle: parseCycle(r.cycle) }; },
     createSession: async (args: Record<string, unknown>) => { const r = record(await call('planning_create_session_v1', args)); if (!revision(r.revision)) throw new PlanningError('invalid', 'Risposta Planning non valida.'); return { revision: r.revision, session: parseSession(r.session) }; },
-    listLinks: async (sessionId: string | null, revisionValue?: string) => {
-      const rows: ActivityLink[] = []; let cursor: string | null = null; let snapshot: string | null = null;
-      for (let n = 0; n < 1000; n++) {
-        const page: Page<ActivityLink> = parsePage<ActivityLink>(await call('planning_list_activity_links_v1', { p_session_id: sessionId, p_limit: 200, p_after_id: cursor, p_expected_revision: revisionValue ?? null }), parseLink);
-        if (snapshot && page.revision !== snapshot) throw new PlanningError('conflict', 'Il piano è cambiato durante la lettura. Ricaricalo.');
-        snapshot = page.revision; rows.push(...page.rows);
-        if (!page.has_more) return { revision: page.revision, rows };
-        cursor = page.next_cursor;
-      }
-      throw new PlanningError('invalid', 'Paginazione Planning non valida.');
-    },
+    listLinks: (sessionId: string | null, revisionValue?: string) =>
+      allPages('planning_list_activity_links_v1', {p_session_id: sessionId, p_expected_revision: revisionValue ?? null},
+        value => parsePage(value, parseLink), 'p_after_id', 200),
     linkActivity: async (sessionId: string, activityId: string, expectedRevision: string) => {
       if (!decimalId(activityId)) throw new PlanningError('invalid', 'Identificativo attività non valido.');
       const r = record(await call('planning_link_activity_v1', { p_session_id: sessionId, p_activity_id: activityId, p_expected_revision: expectedRevision, p_confirm: true }));
