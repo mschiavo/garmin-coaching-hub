@@ -18,8 +18,10 @@ export function CoachOverview({archive, loading, snapshot, cycle, today, day, ti
   const calendar = coachCalendar(snapshot, archive, day, today);
   const selected = calendar.days.find(item => item.date === day)!;
   const covered = indexCoverage(archive, today);
-  const lastWeek = lastCompleteWeek(day, today);
-  const comparison = homogeneousEfficiency(efficiency(archive?.activities ?? []), lastWeek);
+  const lastWeek = lastCompleteWeek(day, day);
+  const comparison = homogeneousEfficiency(efficiency(archive?.activities ?? []), lastWeek,
+    period => !!archive?.requested && period.start >= archive.requested.start &&
+      period.end <= archive.requested.end && covered(period));
   const weekly = archive?.acquired && archive.requested
     ? weeklyReport(archive.activities, archive.daily, comparison.runs, calendar.start,
         {...archive.requested, end: day < archive.requested.end ? day : archive.requested.end},
@@ -51,7 +53,9 @@ export function CoachOverview({archive, loading, snapshot, cycle, today, day, ti
       <p>{calendar.start} — {calendar.end} · {calendar.end >= today ? 'Aperta' : 'Conclusa'}{!weekly || weekly.partial || !weekly.totals.complete ? ' · evidenze parziali' : ''}</p>
       <p>{calendar.days.reduce((total, entry) => total + entry.planned.length, 0)} sedute nel programma della settimana</p>
       {weekly && <p>Training Load · {format(weekly.totals.km)} km · {format(weekly.totals.hours)} h · {weekly.totals.runs} corse registrate{!weekly.totals.distanceComplete || !weekly.totals.durationComplete ? ' · misure incomplete' : ''}</p>}
-      <p>Efficiency · {comparison.change === null ? 'Confronto non disponibile per una coorte omogenea' : `${format(comparison.change)}% · coorte ${comparison.key} · ${comparison.recent}/${comparison.previous} campioni`}</p>
+      <p>Efficiency · {comparison.change !== null ? `${format(comparison.change)}% · coorte ${comparison.key}` :
+        comparison.complete ? 'Campioni insufficienti per una coorte omogenea' : 'Copertura delle finestre non verificata'}</p>
+      <p>Attività Garmin · {comparison.previousPeriod.start} — {comparison.previousPeriod.end} ({comparison.previous} campioni) · {comparison.recentPeriod.start} — {comparison.recentPeriod.end} ({comparison.recent} campioni)</p>
       <details><summary>Recovery descrittivo</summary><ul>{signals.map(signal => <li key={signal.key}>
         {signal.label} · {signal.latest ? `${format(signal.latest.value)} ${signal.unit} il ${signal.latest.date}` : 'misura non disponibile'}
         {' · '}baseline {format(signal.baseline)} ({signal.baselineCount}/28 giorni)

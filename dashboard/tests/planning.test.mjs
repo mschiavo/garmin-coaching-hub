@@ -127,7 +127,7 @@ test('Coach efficiency does not pool underpopulated cohorts', () => {
   const rows = ['2026-11-01', '2026-11-02', '2026-11-03', '2026-10-04', '2026-10-05', '2026-10-06']
     .map((date, index) => ({date, type: index % 3 === 0 ? 'trail_running' : 'running',
       distance_m: 6000, duration_s: 2000, average_hr: 148}));
-  assert.equal(homogeneousEfficiency(efficiency(rows), '2026-11-02').change, null);
+  assert.equal(homogeneousEfficiency(efficiency(rows), '2026-11-02', () => true).change, null);
   const runs = efficiency(rows.map(row => ({...row, type: 'running'})));
-  assert.equal(homogeneousEfficiency(runs, '2026-11-02').change, 0);
+  assert.equal(homogeneousEfficiency(runs, '2026-11-02', () => true).change, 0);
 });

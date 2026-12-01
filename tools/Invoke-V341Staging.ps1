@@ -3,7 +3,7 @@
 param(
     [ValidateSet('Plan','Local','Verify','Snapshot','Install','Fixture','Probe','Dashboard','Backup','Restore')]
     [string]$Task = 'Plan',
-    [ValidateSet('Fresh','Upgrade33','Upgrade34')][string]$Mode = 'Fresh',
+    [ValidateSet('Fresh','Upgrade33','Upgrade34','Fresh43','Upgrade341')][string]$Mode = 'Fresh',
     [ValidateSet('small','large')][string]$Size = 'large',
     [ValidatePattern('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')][string]$Reference = '2024-03-05',
     [string]$Python = 'python',
@@ -12,6 +12,7 @@ param(
     [ValidateRange(1024,65535)][int]$PgPort = 55441,
     [string]$DumpFile,
     [string]$ReviewedToc,
+    [ValidatePattern('^[a-z_][a-z0-9_]{0,62}$')][string[]]$AdditionalRestoreRoles = @(),
     [switch]$Legacy,
     [switch]$VerifyRevisionChange,
     [switch]$ApproveCloud,
@@ -143,6 +144,18 @@ try {
             Invoke-Checked $restore @('--list',"--file=$(Join-Path $folder 'archive.toc')",$DumpFile)
         } else {
             Invoke-Checked $psql ($address + @('-X','-d','gch_v341_restore','-v','ON_ERROR_STOP=1','-f','tests/sql/auth_stub.sql'))
+            if ($Mode -in @('Fresh43','Upgrade341')) {
+                foreach ($role in (@('service_role','gch_staging_writer') + $AdditionalRestoreRoles | Sort-Object -Unique)) {
+                    $sql = "DO 'BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = ''$role'') THEN CREATE ROLE ""$role"" NOLOGIN; END IF; END'"
+                    Invoke-Checked $psql ($address + @('-X','-d','gch_v341_restore','-v','ON_ERROR_STOP=1','-c',$sql))
+                }
+                # initdb already provisioned public. Keep its reviewed COMMENT and ACL entries.
+                $localToc = Join-Path $folder 'restore.toc'
+                Get-Content -LiteralPath $ReviewedToc | ForEach-Object {
+                    if ($_ -cmatch '^\d+;\s+\d+\s+\d+\s+SCHEMA\s+-\s+public\s') { ";$_" } else { $_ }
+                } | Set-Content -LiteralPath $localToc -Encoding utf8NoBOM
+                $ReviewedToc = $localToc
+            }
             $restoreOptions = @("--use-list=$ReviewedToc",'--no-owner')
         }
         Invoke-Checked $restore ($address + $restoreOptions + @('--exit-on-error','--single-transaction','-d','gch_v341_restore',$DumpFile))
@@ -150,6 +163,9 @@ try {
         if ($Task -eq 'Local') { $targets += 'gch_v341_fixture' }
         $snapshots = @(foreach ($db in $targets) {
             (Invoke-Checked $psql ($address + @('-X','-At','-d',$db,'-v','ON_ERROR_STOP=1','-v','local_stub=1','-f','tools/staging_snapshot.sql'))) -join "`n"
+            if ($Mode -in @('Fresh43','Upgrade341')) {
+                (Invoke-Checked $psql ($address + @('-X','-At','-d',$db,'-v','ON_ERROR_STOP=1','-f','tools/staging_planning_snapshot.sql'))) -join "`n"
+            }
         })
         if ($snapshots.Count -eq 2 -and $snapshots[0] -cne $snapshots[1]) { throw 'Origine e ripristino divergono.' }
         Write-Output "Ripristino isolato terminato. Artefatti sintetici in $folder"

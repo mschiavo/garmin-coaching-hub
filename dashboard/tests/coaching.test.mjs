@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assessTraining, COACHING_RULESET_VERSION } from '../src/analytics/coaching.ts';
+import { shift } from '../src/analytics/dates.ts';
 
 const referenceDate = '2026-11-28';
 const cycle = { id: 'cycle-1', start: '2026-11-01', end: '2026-12-31', provenance: 'synthetic fixture' };
@@ -12,6 +13,25 @@ const workouts = [
 const activity = (id, date, plannedWorkoutId) => ({ id, date, type: 'running', name: 'Run', distance_m: 7000, duration_s: 2400, average_hr: 140, plannedWorkoutId });
 const coveredDays = ['2026-11-23', '2026-11-25'].map(date => ({ date, status: 'available', source: 'synthetic' }));
 const base = { goal: null, cycle, workouts, activities: [], daily: [], coverage: coveredDays, referenceDate };
+
+test('Coach evidence records the two actual Efficiency windows and marks a coverage gap partial', () => {
+  const first = '2026-09-28';
+  const coverage = Array.from({length: 56}, (_, offset) => ({
+    date: shift(first, offset), status: 'available', source: 'synthetic',
+  })).concat(coveredDays);
+  const activities = [0, 7, 27, 28, 35, 55].map(offset => activity(`run-${offset}`, shift(first, offset), null));
+  const getEvidence = rows => assessTraining({...base, activities, coverage: rows}).proposals[0].evidence
+    .find(item => item.code === 'PERFORMANCE_COHORT');
+  const evidence = getEvidence(coverage);
+  assert.equal(evidence.status, 'available');
+  assert.deepEqual(evidence.period, {start: first, end: '2026-11-22'});
+  assert.equal(evidence.sampleCount, 6);
+  assert.deepEqual(evidence.sources, ['Attività fornite in input', 'synthetic']);
+  assert.equal(getEvidence(coverage.slice(1)).status, 'partial');
+  const anomalous = assessTraining({...base, activities, coverage, activityArchiveAnomalies: true});
+  assert.equal(anomalous.performance.changePercent, null);
+  assert.equal(anomalous.sessions.missedVerified, 2);
+});
 
 test('maintains a fully evaluated plan using explicit activity links and complete day coverage', () => {
   const result = assessTraining({ ...base, activities: [activity('a1', '2026-11-23', 'easy-1'), activity('a2', '2026-11-25', 'quality-1')] });

@@ -1,6 +1,6 @@
 import { advancedLoad } from './load.ts';
 import { efficiency, homogeneousEfficiency } from './efficiency.ts';
-import { lastCompleteWeek, shift, validDate, type ActivityRow, type DailyRow, type Period } from './dates.ts';
+import { inside, lastCompleteWeek, shift, validDate, type ActivityRow, type DailyRow, type Period } from './dates.ts';
 import { recovery } from './recovery.ts';
 
 export const COACHING_RULESET_VERSION = 'gch-coach-rules/0.1.0';
@@ -37,6 +37,7 @@ export type TrainingAssessment = {
 export type CoachingInput = {
   goal: AthleteGoal | null; cycle: PlanCycle | null; workouts: PlannedWorkout[];
   activities: ObservedActivity[]; daily: DailyRow[]; coverage: CoverageEvidence[];
+  activityArchiveAnomalies?: boolean;
   referenceDate: string; rules?: { reviewAfterVerifiedMisses?: number; proposalHorizonDays?: number };
 };
 
@@ -111,9 +112,10 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
     return true;
   };
   const load = advancedLoad(input.activities, week, covered, date);
-  const runs = efficiency(input.activities);
-  const perf = validReference ? homogeneousEfficiency(runs, lastCompleteWeek(date, date)) : { recent: 0, previous: 0, change: null };
-  const perfStatus: EvidenceStatus = perf.change === null ? (perf.recent || perf.previous ? 'partial' : 'unknown') : 'available';
+  const runs = efficiency(activities.rows);
+  const perf = validReference && !invalid ? homogeneousEfficiency(runs, lastCompleteWeek(date, date),
+    period => !input.activityArchiveAnomalies && covered(period)) : null;
+  const perfStatus: EvidenceStatus = perf?.change != null ? 'available' : (perf?.recent || perf?.previous ? 'partial' : 'unknown');
   const recoveryRows = recovery(input.daily, priorDays);
   const recoverySignals: RecoverySignal[] = recoveryRows.map(signal => ({
     metric: signal.key, value: signal.latest?.value ?? null, baseline: signal.baseline,
@@ -147,9 +149,17 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
   const recoveryEvidence = evidence('RECOVERY_CONTEXT', input.daily.length ? 'partial' : 'unknown',
     'Le misure recovery sono mostrate come contesto descrittivo e non determinano da sole una prescrizione.',
     ['analytics/recovery.ts', 'daily_summary'], input.daily.length, priorDays);
+  const performanceSources = new Set(perf?.runs.map(({row}) => row.provenance || 'Attività fornite in input'));
+  if (perf) {
+    for (const row of coverageMap.values()) {
+      if (inside(row.date, perf.period)) performanceSources.add(row.source);
+    }
+  }
   const performanceEvidence = evidence('PERFORMANCE_COHORT', perfStatus,
-    perf.change === null ? 'Confronto di coorte omogenea non disponibile: campioni insufficienti.' : `Variazione descrittiva della coorte: ${perf.change.toFixed(1)}%.`,
-    ['analytics/efficiency.ts', 'attività complete'], perf.recent + perf.previous, priorDays);
+    perf?.change != null ? `Variazione descrittiva della coorte ${perf.key}: ${perf.change.toFixed(1)}%.` :
+      perf?.complete ? 'Campioni insufficienti per una coorte omogenea.' : 'Copertura delle finestre non verificata.',
+    [...performanceSources].sort(),
+    perf ? perf.recent + perf.previous : 0, perf?.period ?? null);
 
   const proposals: CoachProposal[] = [];
   const validity = validReference ? futureEnd : date;
@@ -186,7 +196,7 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
     situation: proposals[0].explanation,
     sessions: { eligible: past.length, completed: matched.length, missedVerified: missed.length, uncertain },
     runningLoad: load,
-    performance: { status: perfStatus, changePercent: perf.change, recentSamples: perf.recent, priorSamples: perf.previous },
+    performance: { status: perfStatus, changePercent: perf?.change ?? null, recentSamples: perf?.recent ?? 0, priorSamples: perf?.previous ?? 0 },
     recovery: recoverySignals, proposals, limitations: [
       'Obiettivo e piano sono input espliciti effimeri; non sono collegati a Planning persistente.',
       'Solo plannedWorkoutId collega un’attività a una seduta; la coincidenza di data non prova l’associazione.',

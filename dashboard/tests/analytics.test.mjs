@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validDate, shift, weeks, horizon, lastCompleteWeek } from '../src/analytics/dates.ts';
-import { efficiency, weeklyEfficiency, efficiencyChange, cohortKey } from '../src/analytics/efficiency.ts';
+import { efficiency, weeklyEfficiency, efficiencyChange, homogeneousEfficiency, cohortKey } from '../src/analytics/efficiency.ts';
 import { bestActivities, projectRace } from '../src/analytics/performance.ts';
 import { metrics, recovery, recoveryTrend } from '../src/analytics/recovery.ts';
 import { advancedLoad, loadDistribution } from '../src/analytics/load.ts';
@@ -9,6 +9,24 @@ import { weeklyReport, reportMarkdown } from '../src/analytics/weeklyReport.ts';
 
 const activity = (date, overrides = {}) => ({ id: 1, date, type: 'running', name: 'Sintetica', distance_m: 10000, duration_s: 3600, average_hr: 150, ...overrides });
 const day = (date, overrides = {}) => ({ date, hrv: 50, resting_hr: 56, sleep_h: 7, stress: 0, bb_charged: 0, bb_drained: 0, steps: null, ...overrides });
+
+test('Coach Efficiency requires both complete ISO windows and three samples of the same cohort on each side', () => {
+  const previous = ['2025-12-29', '2026-01-03', '2026-01-25'].map(date => activity(date));
+  const recent = ['2026-01-26', '2026-02-01', '2026-02-22'].map(date => activity(date, {duration_s: 3000}));
+  const excluded = [activity('2025-12-28'), activity('2026-02-23'), activity('2026-02-01', {average_hr: 149})];
+  const compare = (rows, covered) => homogeneousEfficiency(efficiency(rows), lastCompleteWeek('2026-02-23', '2026-02-23'), covered);
+  const complete = compare([...previous, ...recent, ...excluded], () => true);
+  assert.deepEqual(complete.previousPeriod, {start: '2025-12-29', end: '2026-01-25'});
+  assert.deepEqual(complete.recentPeriod, {start: '2026-01-26', end: '2026-02-22'});
+  assert.deepEqual([complete.previous, complete.recent], [3, 3]);
+  assert.ok(Math.abs(complete.change - 20) < 1e-10);
+  for (const missing of ['2025-12-29', '2026-02-22']) {
+    const partial = compare([...previous, ...recent], ({start, end}) => missing < start || missing > end);
+    assert.equal(partial.complete, false);
+    assert.equal(partial.change, null);
+  }
+  assert.equal(compare([...previous, ...recent.slice(1), ...excluded], () => true).change, null);
+});
 
 test('calendar validates dates, crosses year boundaries and orders the observed horizon', () => {
   assert.equal(validDate('2026-02-30'), false);

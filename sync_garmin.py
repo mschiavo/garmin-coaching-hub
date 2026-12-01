@@ -104,12 +104,16 @@ def main(job):
     today = datetime.now(TIMEZONE).date()
     start = today - timedelta(days=days - 1)
     with writer(fail_if_missing_env("SUPABASE_DATABASE_URL")) as (conn, version):
-        token = authenticate_garmin(fail_if_missing_env("GARMIN_PERSONAL_API_KEY"))
-        with GarminPersonalApiClient(token) as garmin:
-            job.run("activities", start, today, lambda: import_activities(conn, version, garmin, start, today, today))
-            for day in dates(start, today):
-                for source in SOURCES:
-                    job.run(source, day, day, lambda: daily_import(conn, version, garmin, day, source, today))
+        sync_window(job, conn, version, start, today, today, fail_if_missing_env("GARMIN_PERSONAL_API_KEY"))
+
+
+def sync_window(job, conn, version, start, end, today, api_key):
+    token = authenticate_garmin(api_key)
+    with GarminPersonalApiClient(token) as garmin:
+        job.run("activities", start, end, lambda: import_activities(conn, version, garmin, start, end, today))
+        for day in dates(start, end):
+            for source in SOURCES:
+                job.run(source, day, day, lambda: daily_import(conn, version, garmin, day, source, today))
 
 
 def run_job(operation):

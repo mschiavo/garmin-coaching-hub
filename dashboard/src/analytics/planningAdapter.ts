@@ -69,7 +69,7 @@ export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links
     ...activity,
     id: canonicalId(activity.id)!,
     plannedWorkoutId: linkByActivity.get(canonicalId(activity.id)!) ?? null,
-    provenance: 'Garmin archive RPC V2 · associazione manuale Planning',
+    provenance: 'Garmin archive RPC V2',
   }));
   const pastSessionDates = new Set(workouts
     .filter(workout => workout.date < referenceDate && workout.status !== 'skipped' && workout.status !== 'cancelled')
@@ -89,6 +89,7 @@ export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links
     goal: null,
     cycle: { id: cycle.id, start: cycle.start_date, end: cycle.end_date, provenance: 'Planning persistente RPC V1' },
     workouts, activities, daily: archive.daily, coverage, referenceDate,
+    activityArchiveAnomalies: archive.metadata.anomalies.activities > 0,
   };
   const assessment = assessTraining(input);
   const proposals = assessment.proposals.map(proposal => proposal.decision === 'abstain'

@@ -26,7 +26,11 @@ P1, export settimanale da Coach, è rimasto fuori per preservare il perimetro P0
 
 ## Staging e limiti operativi
 
-Il collaudo con Garmin reale resta aperto. Il [piano staging](V4_3_STAGING_PLAN.md) richiede progetto e restore separati, procedura per 0036–0038, backup di `planning_private` e verifica di certificato e marker sulla stessa connessione del writer. Nessuna connessione a Garmin, NAS, Supabase Cloud o produzione.
+Il collaudo con Garmin reale resta aperto. Il [runbook staging](V4_3_STAGING_PLAN.md) documenta installazione, upgrade, backup di `planning_private`, ripristino isolato e il percorso dedicato del writer.
+
+## Evidenze GitHub della base V4.3
+
+Sul commit `4e7a81c1b3204f745cdcfc1bca56a4bf7d73b2be` sono riusciti [Community Edition Checks 46644868156](https://github.com/mschiavo/garmin-coaching-hub/actions/runs/46644868156) e [Planning RPC Supabase E2E 46644868137](https://github.com/mschiavo/garmin-coaching-hub/actions/runs/46644868137).
 
 ## Risultati Docker locali
 

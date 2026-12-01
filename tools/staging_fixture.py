@@ -35,7 +35,7 @@ def staging_connection(env):
     ca_path = Path(env.get("GCH_STAGING_DB_CA_FILE", ""))
     ca = options.get("sslrootcert")
     if (
-        any(key.startswith("PG") for key in env)
+        any(key.upper().startswith("PG") for key in env)
         or set(options) - {"host", "port", "dbname", "user", "password", "sslmode", "sslrootcert"}
         or options.get("host") != f"db.{ref}.supabase.co"
         or options.get("dbname") != "postgres"
@@ -45,7 +45,7 @@ def staging_connection(env):
         or not options.get("user") or not options.get("password")
     ):
         raise StagingTargetError("Usare una connessione diretta TLS verificata al progetto di staging")
-    return ref, options
+    return ref, options | {"gssencmode": "disable"}
 
 
 def marker_query(conn, ref):

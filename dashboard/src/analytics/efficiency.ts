@@ -1,4 +1,5 @@
 import { inside, isRun, median, monday, positive, shift, validDate, weeks, type ActivityRow, type Period } from './dates.ts';
+import type { Covered } from './coverage.ts';
 
 export const distanceLabels = ['<3 km', '3–<5 km', '5–<10 km', '10–<15 km', '15–<22 km', '≥22 km'];
 export const distanceBand = (km: number) => [3, 5, 10, 15, 22, Infinity].findIndex(limit => km < limit);
@@ -10,7 +11,7 @@ export function runPace(row: ActivityRow): number | null {
   return positive(pace) ? pace : null;
 }
 
-export function efficiency(rows: ActivityRow[]) {
+export function efficiency<T extends ActivityRow>(rows: T[]) {
   return rows.flatMap(row => {
     const pace = runPace(row);
     if (!isRun(row) || !validDate(row.date) || !positive(pace) || !positive(row.average_hr) || !positive(row.distance_m) ||
@@ -45,12 +46,17 @@ export function weeklyEfficiency(runs: EfficientRun[], period: Period) {
   });
 }
 
-export function efficiencyChange(runs: EfficientRun[], lastWeek: string) {
-  const sample = (offset: number) => runs.filter(run => inside(run.row.date, {
+function comparisonWindows(lastWeek: string) {
+  const window = (offset: number): Period => ({
     start: shift(lastWeek, offset - 21), end: shift(lastWeek, offset + 6),
-  }));
-  const recent = sample(0);
-  const previous = sample(-28);
+  });
+  return { recentPeriod: window(0), previousPeriod: window(-28) };
+}
+
+export function efficiencyChange(runs: EfficientRun[], lastWeek: string) {
+  const { recentPeriod, previousPeriod } = comparisonWindows(lastWeek);
+  const recent = runs.filter(run => inside(run.row.date, recentPeriod));
+  const previous = runs.filter(run => inside(run.row.date, previousPeriod));
   const baseline = median(previous.map(run => run.index));
   const current = median(recent.map(run => run.index));
   const change = recent.length >= 3 && previous.length >= 3 && positive(baseline) && positive(current)
@@ -58,10 +64,13 @@ export function efficiencyChange(runs: EfficientRun[], lastWeek: string) {
   return { recent: recent.length, previous: previous.length, change: Number.isFinite(change) ? change : null };
 }
 
-export function homogeneousEfficiency(runs: EfficientRun[], lastWeek: string) {
-  const groups = new Map<string, EfficientRun[]>();
+export function homogeneousEfficiency<T extends EfficientRun>(runs: T[], lastWeek: string, covered: Covered) {
+  const windows = comparisonWindows(lastWeek);
+  const period = {start: windows.previousPeriod.start, end: windows.recentPeriod.end};
+  const complete = covered(windows.previousPeriod) && covered(windows.recentPeriod);
+  const groups = new Map<string, T[]>();
   for (const run of runs) {
-    if (run.cohort.distance === 0) continue;
+    if (run.cohort.distance === 0 || !inside(run.row.date, period)) continue;
     const key = cohortKey(run.cohort);
     const group = groups.get(key) ?? [];
     group.push(run);
@@ -71,5 +80,6 @@ export function homogeneousEfficiency(runs: EfficientRun[], lastWeek: string) {
     .sort((a, b) => Number(b.change !== null) - Number(a.change !== null) ||
       Math.min(b.recent, b.previous) - Math.min(a.recent, a.previous) ||
       b.recent + b.previous - a.recent - a.previous || a.key.localeCompare(b.key));
-  return ranked[0] ?? {key: '', runs: [], recent: 0, previous: 0, change: null};
+  const result = ranked[0] ?? {key: '', runs: [], recent: 0, previous: 0, change: null};
+  return {...result, ...windows, period, complete, change: complete ? result.change : null};
 }
