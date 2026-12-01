@@ -108,6 +108,8 @@ async function signIn(page: Page) {
 }
 
 async function navigateTo(page: Page, id: string) {
+  // Wait for the authenticated shell before using visibility to choose the navigation.
+  await expect(page.locator('.v4-app-shell')).toBeVisible();
   const desktopItem = page.locator(`.v4-sidebar [data-nav-id="${id}"]`);
   if (await desktopItem.isVisible().catch(() => false)) {
     await desktopItem.click();
