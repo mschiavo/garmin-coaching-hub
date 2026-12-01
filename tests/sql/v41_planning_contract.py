@@ -478,6 +478,10 @@ class PlanningRPC(unittest.TestCase):
             self.assertEqual(linked["activity_id"], str(activity_id), "bigint id must remain decimal text")
             self.assertRegex(global_revision_after_link, r"^(0|[1-9][0-9]*)$")
             self.assertRegex(linked["revision"], r"^[1-9][0-9]*$")
+            self.assertTrue(linked["linked_at"])
+            link_page = conn.execute("SELECT public.planning_list_activity_links_v1(%s,100,NULL,%s)",
+                                     (first["id"], global_revision_after_link)).fetchone()[0]
+            self.assertEqual(link_page["rows"], [linked])
             with self.assertRaises(errors.UniqueViolation):
                 conn.execute("SELECT public.planning_link_activity_v1(%s,%s,%s,true)",
                              (second["id"], str(activity_id), global_revision_after_link))
@@ -491,6 +495,9 @@ class PlanningRPC(unittest.TestCase):
             api_revision = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
             reference_date = conn.execute("SELECT CURRENT_DATE").fetchone()[0]
             self.login_as(conn, ALLOWED)
+            list_decisions = "SELECT public.planning_list_coach_decisions_v1(100,NULL,%s)"
+            before_page = conn.execute(list_decisions, (str(api_revision),)).fetchone()[0]
+            self.assertFalse(before_page["has_more"])
             decision_args = (f"gch-coach-rules/0.1.0:abstain:insufficient-plan:{cycle_id}", cycle_id,
                              cycle["revision"], None, None, str(api_revision), str(archive_revision),
                              "gch-coach-rules/0.1.0", reference_date, reference_date + timedelta(days=7),
@@ -500,14 +507,20 @@ class PlanningRPC(unittest.TestCase):
             second_decision = conn.execute(call, decision_args).fetchone()[0]
             self.assertEqual(first_decision["decision_id"], second_decision["decision_id"])
             self.assertTrue(second_decision["idempotent"], "double click returns the existing durable decision")
+            with self.assertRaises(errors.InvalidParameterValue):
+                conn.execute(call, (decision_args[0], None, *decision_args[2:]))
             self.admin_as(conn)
             self.assertEqual(conn.execute("SELECT count(*) FROM planning_private.coach_decisions WHERE proposal_id=%s",
                                           (decision_args[0],)).fetchone()[0], 1)
             revision_after_decision = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
             self.login_as(conn, ALLOWED)
-            decision_page = conn.execute("SELECT public.planning_list_coach_decisions_v1(100,NULL,%s)",
-                                         (str(revision_after_decision),)).fetchone()[0]
-            self.assertEqual(len(decision_page["rows"]), 1)
+            decision_page = conn.execute(list_decisions, (str(revision_after_decision),)).fetchone()[0]
+            self.assertFalse(decision_page["has_more"])
+            self.assertEqual(decision_page["count"], before_page["count"] + 1)
+            self.assertCountEqual(
+                [row["id"] for row in decision_page["rows"]],
+                [row["id"] for row in before_page["rows"]] + [first_decision["decision_id"]],
+            )
 
             conn.execute("SELECT pg_catalog.set_config('request.jwt.claim.sub',%s,false)", (DENIED,))
             with self.assertRaises(errors.InsufficientPrivilege):
@@ -556,6 +569,10 @@ class PlanningRPC(unittest.TestCase):
                 "SELECT public.planning_create_session_v1(%s,'running','quality','Quality target',%s,%s,12,NULL,NULL,NULL,NULL)",
                 (quality_date, cycle_id, quality_week),
             ).fetchone()[0]["session"]
+            standalone = conn.execute(
+                "SELECT public.planning_create_session_v1(%s,'running','quality','Standalone quality')",
+                (quality_date,),
+            ).fetchone()[0]["session"]
             self.admin_as(conn)
             expected_api = conn.execute("SELECT revision FROM planning_private.api_state WHERE singleton").fetchone()[0]
             archive_revision = conn.execute("SELECT revision FROM coaching.intelligence_state WHERE singleton").fetchone()[0]
@@ -568,6 +585,14 @@ class PlanningRPC(unittest.TestCase):
                 '{"session_type":"easy","title":"Quality target · versione facile proposta"}',
             )
             approve_sql = "SELECT public.planning_record_coach_decision_v1(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)"
+            standalone_args = (
+                f"gch-coach-rules/0.1.0:modify:{standalone['id']}:{quality_date}",
+                cycle_id, cycle["revision"], standalone["id"], standalone["revision"],
+                *approve_args[5:-1],
+                '{"session_type":"easy","title":"Standalone quality · versione facile proposta"}',
+            )
+            with self.assertRaises(errors.SerializationFailure):
+                conn.execute(approve_sql, standalone_args)
             with self.assertRaises(errors.InvalidParameterValue):
                 conn.execute(approve_sql, approve_args[:-1] + (None,))
             with self.assertRaises(errors.InvalidParameterValue):

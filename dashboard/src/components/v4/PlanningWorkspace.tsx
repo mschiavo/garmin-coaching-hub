@@ -33,7 +33,9 @@ export function PlanningWorkspace({ rpc, archive, today }: Props) {
     }
     const linksPage = await api.listLinks(null, cycles.revision);
     const decisionPage = await api.listDecisions(cycles.revision);
-    const links = linksPage.rows; const decisions = decisionPage.rows;
+    const sessionIds = new Set(sessions.map(session => session.id));
+    const links = linksPage.rows.filter(link => sessionIds.has(link.session_id));
+    const decisions = decisionPage.rows;
     signal.throwIfAborted();
     setState({ revision: cycles.revision, cycles: cycles.rows, sessions, links, decisions });
     cycleIdRef.current = currentId; setCycleId(currentId);

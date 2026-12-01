@@ -131,7 +131,8 @@ BEGIN
   RETURN pg_catalog.jsonb_build_object('revision', api_revision::text,
     'link', pg_catalog.jsonb_build_object('id', new_link.id::text, 'session_id', new_link.session_id::text,
       'activity_id', new_link.activity_id::text, 'link_source', new_link.link_source,
-      'verification_state', new_link.verification_state, 'revision', new_link.revision::text));
+      'verification_state', new_link.verification_state,
+      'linked_at', new_link.linked_at, 'revision', new_link.revision::text));
 EXCEPTION WHEN unique_violation THEN
   RAISE EXCEPTION 'Activity already has an active planning link' USING ERRCODE = '23505';
 END $$;
@@ -191,7 +192,8 @@ DECLARE subject uuid; cycle_row planning_private.plan_cycles%ROWTYPE;
   change_key_count integer;
 BEGIN
   subject := planning_private.require_allowed_user();
-  IF p_proposal_id IS NULL OR pg_catalog.length(p_proposal_id) NOT BETWEEN 1 AND 200
+  IF p_cycle_id IS NULL
+     OR p_proposal_id IS NULL OR pg_catalog.length(p_proposal_id) NOT BETWEEN 1 AND 200
      OR p_proposal_id !~ '^[A-Za-z0-9/._:-]+$'
      OR p_algorithm_version IS DISTINCT FROM 'gch-coach-rules/0.1.0'
      OR p_decision IS NULL OR p_decision NOT IN ('approved','rejected')
@@ -286,7 +288,7 @@ BEGIN
     RAISE EXCEPTION 'Planning cycle revision conflict' USING ERRCODE = '40001';
   END IF;
   IF p_session_id IS NOT NULL AND
-     (session_row.cycle_id <> p_cycle_id OR session_row.revision::text <> p_expected_session_revision) THEN
+     (session_row.cycle_id IS DISTINCT FROM p_cycle_id OR session_row.revision::text <> p_expected_session_revision) THEN
     RAISE EXCEPTION 'Planning session revision conflict' USING ERRCODE = '40001';
   END IF;
   SELECT revision INTO archive_revision FROM coaching.intelligence_state WHERE singleton FOR SHARE;

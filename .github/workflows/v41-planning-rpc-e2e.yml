@@ -13,7 +13,9 @@ on:
       - dashboard/src/analytics/planningAdapter.ts
       - dashboard/src/planning/client.ts
       - dashboard/tests/planning.integration.spec.ts
+      - dashboard/tests/supabase.integration.spec.ts
       - dashboard/tests/coaching.test.mjs
+      - dashboard/tests/planning.test.mjs
       - dashboard/playwright.integration.config.ts
       - dashboard/package.json
       - dashboard/package-lock.json

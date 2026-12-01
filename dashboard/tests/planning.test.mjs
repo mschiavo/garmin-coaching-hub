@@ -59,11 +59,30 @@ test('coach adapter requires verified complete coverage and explicit activity li
 
   const incomplete = adaptPlanningToCoaching(cycle, sessions, [link], archive([verifiedEmpty('2026-11-21')]), '2026-11-28');
   assert.equal(incomplete.status, 'ready');
-  if (incomplete.status === 'ready') assert.equal(incomplete.assessment.proposals[0].decision, 'abstain');
+  if (incomplete.status === 'ready') {
+    const abstention = incomplete.assessment.proposals[0];
+    assert.equal(abstention.decision, 'abstain');
+    assert.equal(abstention.id, `gch-coach-rules/0.1.0:abstain:coverage:${cycle.id}`);
+  }
   const noLink = adaptPlanningToCoaching(cycle, sessions, [], archive(sufficient), '2026-11-28');
   assert.equal(noLink.status, 'ready');
   if (noLink.status === 'ready') assert.equal(noLink.assessment.sessions.completed, 0);
   assert.equal(adaptPlanningToCoaching(cycle, [sessions[0], { ...sessions[1], session_type: 'tempo-unknown' }], [], archive(sufficient), '2026-11-28').status, 'abstain');
   assert.equal(adaptPlanningToCoaching(cycle, sessions, [{ ...link, activity_id: '9223372036854775808' }], archive(sufficient), '2026-11-28').status, 'abstain');
   assert.equal(applicableSessionChange({ status: 'abstain', reason: 'missing', limitations: [] }), null);
+});
+
+test('only conflicts on past session dates invalidate the planning assessment', () => {
+  const conflict = day => ({ ...verifiedEmpty(day), reconciliation: 'conflict', missing_count: 1 });
+  const unrelated = adaptPlanningToCoaching(cycle, sessions, [link],
+    archive([verifiedEmpty('2026-11-21'), verifiedEmpty('2026-11-24'), conflict('2026-11-23')]), '2026-11-28');
+  assert.equal(unrelated.status, 'ready');
+  assert.equal(unrelated.assessment.proposals[0].decision, 'modify');
+  assert.equal(unrelated.input.coverage.find(row => row.date === '2026-11-23').status, 'partial');
+
+  const relevant = adaptPlanningToCoaching(cycle, sessions, [link],
+    archive([conflict('2026-11-21'), verifiedEmpty('2026-11-24')]), '2026-11-28');
+  assert.equal(relevant.status, 'ready');
+  assert.equal(relevant.assessment.status, 'invalid');
+  assert.equal(relevant.assessment.proposals[0].decision, 'abstain');
 });

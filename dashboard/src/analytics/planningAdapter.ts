@@ -1,4 +1,4 @@
-import { assessTraining, type CoachingInput, type TrainingAssessment } from './coaching.ts';
+import { assessTraining, type CoachingInput, type CoverageEvidence, type TrainingAssessment } from './coaching.ts';
 import type { Archive } from '../dataApi.ts';
 import type { ActivityLink, Cycle, Session } from '../planning/client.ts';
 
@@ -70,18 +70,29 @@ export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links
     plannedWorkoutId: linkByActivity.get(canonicalId(activity.id)!) ?? null,
     provenance: 'Garmin archive RPC V2 · associazione manuale Planning',
   }));
-  const coverage = archive.coverage.filter(row => row.source === 'activities').map(row => ({
-    date: row.date,
-    status: verifiedCoverage(archive, row.date) ? 'available' as const : row.reconciliation === 'conflict' ? 'invalid' as const : 'partial' as const,
-    source: 'Garmin archive RPC V2 · activity coverage',
-    reason: verifiedCoverage(archive, row.date) ? undefined : 'Copertura assente, parziale o non riconciliata.',
-  }));
+  const pastSessionDates = new Set(workouts
+    .filter(workout => workout.date < referenceDate && workout.status !== 'skipped' && workout.status !== 'cancelled')
+    .map(workout => workout.date));
+  const coverage: CoverageEvidence[] = archive.coverage.filter(row => row.source === 'activities').map(row => {
+    const verified = verifiedCoverage(archive, row.date);
+    const relevantConflict = row.reconciliation === 'conflict' && pastSessionDates.has(row.date);
+    return {
+      date: row.date,
+      status: verified ? 'available' : relevantConflict ? 'invalid' : 'partial',
+      source: 'Garmin archive RPC V2 · activity coverage',
+      reason: verified ? undefined : 'Copertura assente, parziale o non riconciliata.',
+    };
+  });
   const input: CoachingInput = {
     goal: null,
     cycle: { id: cycle.id, start: cycle.start_date, end: cycle.end_date, provenance: 'Planning persistente RPC V1' },
     workouts, activities, daily: archive.daily, coverage, referenceDate,
   };
-  return { status: 'ready', input, assessment: assessTraining(input), limitations };
+  const assessment = assessTraining(input);
+  const proposals = assessment.proposals.map(proposal => proposal.decision === 'abstain'
+    ? { ...proposal, id: `${proposal.id}:${cycle.id}` }
+    : proposal);
+  return { status: 'ready', input, assessment: { ...assessment, proposals }, limitations };
 }
 
 export function applicableSessionChange(result: PlanningAssessmentResult) {
