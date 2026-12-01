@@ -29,10 +29,10 @@ test('desktop/tablet: sections, collapsed preference, keyboard and constrained h
   expect(initialWidth).toBeGreaterThanOrEqual(230);
   await page.getByRole('button', { name: 'Riduci navigazione' }).click();
   await expect(page.getByRole('button', { name: 'Espandi navigazione' })).toBeVisible();
-  expect(await sidebar.evaluate(element => element.getBoundingClientRect().width)).toBeLessThan(100);
+  await expect.poll(() => sidebar.evaluate(element => element.getBoundingClientRect().width)).toBeLessThan(100);
   expect(await page.evaluate(() => localStorage.getItem('gch-v4-sidebar-collapsed'))).toBe('true');
   await page.reload();
-  expect(await sidebar.evaluate(element => element.getBoundingClientRect().width)).toBeLessThan(100);
+  await expect.poll(() => sidebar.evaluate(element => element.getBoundingClientRect().width)).toBeLessThan(100);
   await page.getByRole('button', { name: 'Espandi navigazione' }).click();
 
   await page.getByRole('button', { name: 'Apri altre sezioni' }).focus();
