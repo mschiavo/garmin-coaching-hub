@@ -69,7 +69,8 @@ jobs:
               with tempfile.TemporaryDirectory() as folder:
                   trust = Path(folder) / "supabase-ca.crt"
                   trust.write_bytes(base64.b64decode(ca, validate=True))
-                  options.update(sslmode="verify-full", sslrootcert=str(trust),
+                  options.update(host="db.ipnqliqcftemcpscskpp.supabase.co", port="5432",
+                                 user=user.split(".", 1)[0], sslmode="verify-full", sslrootcert=str(trust),
                                  connect_timeout=8, gssencmode="disable")
                   try:
                       conn = psycopg.connect(**options, autocommit=True, prepare_threshold=None)
