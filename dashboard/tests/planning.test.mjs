@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPlanningClient, PlanningError } from '../src/planning/client.ts';
 import { adaptPlanningToCoaching, applicableSessionChange } from '../src/analytics/planningAdapter.ts';
+import { longRunReview } from '../src/analytics/longRunReview.ts';
 
 const cycle = { id: 'a98e4552-8c7b-4bb5-9f0c-9aa3bf31c201', name: 'Synthetic', start_date: '2026-11-21', end_date: '2026-12-05', timezone: 'Europe/Rome', status: 'draft', revision: '1' };
 const session = (id, day, type, title = type) => ({ id: `a98e4552-8c7b-4bb5-9f0c-9aa3bf31c20${id}`, cycle_id: cycle.id, week_start: '2026-11-16', session_date: day, sport: 'running', session_type: type, title, description: null, notes: null, target_distance_m: null, target_duration_s: null, status: 'planned', completion_kind: null, revision: '1' });
@@ -130,4 +131,62 @@ test('Coach efficiency does not pool underpopulated cohorts', () => {
   assert.equal(homogeneousEfficiency(efficiency(rows), '2026-11-02', () => true).change, null);
   const runs = efficiency(rows.map(row => ({...row, type: 'running'})));
   assert.equal(homogeneousEfficiency(runs, '2026-11-02', () => true).change, 0);
+});
+
+test('half-marathon long-run review uses explicit verified links and keeps recovery descriptive', () => {
+  const long = (id, day, extra = {}) => ({ ...session(id, day, 'long', `Long ${id}`), target_distance_m: '12000', ...extra });
+  const linkedId = '9010000000000002';
+  const linkedDay = '2026-11-23';
+  const syntheticArchive = archive([
+    {...verifiedEmpty('2026-11-22'), reconciliation: 'verified', observed_count: 0, missing_count: 0},
+    {...verifiedEmpty(linkedDay), attempt_state: 'success_with_data', evidence: 'success_with_data', item_count: 1, reconciliation: 'verified', observed_count: 1},
+  ]);
+  syntheticArchive.activities.push({id: linkedId, date: linkedDay, type: 'running', name: 'Synthetic long', distance_m: 11800, duration_s: 5000, average_hr: null});
+  syntheticArchive.daily.push({date: linkedDay, sleep_h: 7.5, hrv: 48, resting_hr: null, stress: null, bb_charged: null, bb_drained: null, steps: null});
+  const rows = [long(1, linkedDay), long(2, '2026-11-22'),
+    long(3, '2026-11-24', {completion_kind: 'manual', status: 'completed'}),
+    long(4, '2026-11-25'), long(6, '2026-11-26', {status: 'completed'}), long(5, '2026-11-30')];
+  const verifiedLink = {...link, session_id: rows[0].id, activity_id: linkedId, verification_state: 'verified'};
+  const snapshot = {
+    sessions: rows, links: [verifiedLink], globalLinks: [verifiedLink],
+  };
+  const result = longRunReview(snapshot, syntheticArchive, '2026-11-29');
+  assert.deepEqual(result.map(row => row.state), ['verified_empty', 'linked', 'manual', 'unknown', 'partial', 'planned']);
+  assert.equal(result[1].distanceDifferenceM, -200);
+  assert.equal(result[1].sleepHours, 7.5);
+  assert.equal(result[1].hrv, 48);
+  assert.equal(result[1].recoveryContext, 'available');
+  assert.equal(result[0].activity, null, 'verified absence is not represented as a missed workout activity');
+  assert.equal(result[4].stateLabel, 'Completamento senza associazione verificabile');
+  assert.equal(longRunReview({...snapshot, sessions: rows.map((row, i) => i === 0 ? {...row, sport: 'cycling'} : row)}, syntheticArchive, '2026-11-29').length, 5);
+});
+
+test('long-run review surfaces duplicate links, unverified links, and conflicting recovery rows', () => {
+  const baseSession = {...session(1, '2026-11-23', 'long'), target_distance_m: '12000'};
+  const firstLink = {...link, session_id: baseSession.id};
+  const secondLink = {...firstLink, id: 'a98e4552-8c7b-4bb5-9f0c-9aa3bf31c298', activity_id: '9010000000000002'};
+  const syntheticArchive = archive();
+  syntheticArchive.daily.push(
+    {date: baseSession.session_date, sleep_h: 7, hrv: null, resting_hr: null, stress: null, bb_charged: null, bb_drained: null, steps: null},
+    {date: baseSession.session_date, sleep_h: 8, hrv: 40, resting_hr: null, stress: null, bb_charged: null, bb_drained: null, steps: null},
+  );
+  const multiple = longRunReview({sessions: [baseSession], links: [firstLink, secondLink]}, syntheticArchive, '2026-11-29')[0];
+  assert.equal(multiple.state, 'conflict');
+  assert.equal(multiple.recoveryContext, 'conflict');
+  const unverified = longRunReview({sessions: [baseSession], links: [{...firstLink, verification_state: 'pending'}]}, syntheticArchive, '2026-11-29')[0];
+  assert.equal(unverified.state, 'partial');
+  assert.equal(unverified.activity, null);
+});
+
+test('long-run review does not treat an unlinked same-day Garmin activity as verified absence or completion', () => {
+  const planned = {...session(1, '2026-11-22', 'long'), target_distance_m: '12000'};
+  const syntheticArchive = archive([
+    {...verifiedEmpty(planned.session_date), attempt_state: 'success_with_data', evidence: 'success_with_data', item_count: 1, reconciliation: 'verified', observed_count: 1},
+  ]);
+  syntheticArchive.activities.push({id: '9010000000000002', date: planned.session_date, type: 'running', name: 'Unlinked synthetic activity', distance_m: 5000, duration_s: 1800, average_hr: null});
+  const row = longRunReview({sessions: [planned], links: []}, syntheticArchive, '2026-11-29')[0];
+  assert.equal(row.state, 'partial');
+  assert.equal(row.stateLabel, 'Attività del giorno non associata a questo lungo');
+  assert.equal(row.activity, null);
+  assert.equal(row.distanceDifferenceM, null);
 });

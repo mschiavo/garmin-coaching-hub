@@ -8,6 +8,7 @@ import {lastCompleteWeek, windowEnding} from '../../analytics/dates.ts';
 import {format, weeklyReport} from '../../analytics/weeklyReport.ts';
 import {recovery} from '../../analytics/recovery.ts';
 import {loadTotals} from '../../analytics/load.ts';
+import {longRunReview} from '../../analytics/longRunReview.ts';
 
 const qualityLabels = {verified: 'Verificata', historical: 'Evidenza storica', conflict: 'Discordante', partial: 'Parziale', unknown: 'Sconosciuta'};
 
@@ -29,6 +30,8 @@ export function CoachOverview({archive, loading, snapshot, cycle, today, day, ti
     : null;
   const daily = archive ? loadTotals(archive.activities, {start: day, end: day}, covered) : null;
   const signals = recovery(archive?.daily ?? [], windowEnding(day, 28));
+  const longRuns = longRunReview(snapshot, archive, today);
+  const km = (metres: number | null) => metres === null ? 'non disponibile' : `${format(metres / 1000)} km`;
 
   return <>
     <div className="planning-live__grid">
@@ -60,6 +63,16 @@ export function CoachOverview({archive, loading, snapshot, cycle, today, day, ti
         {signal.label} · {signal.latest ? `${format(signal.latest.value)} ${signal.unit} il ${signal.latest.date}` : 'misura non disponibile'}
         {' · '}baseline {format(signal.baseline)} ({signal.baselineCount}/28 giorni)
       </li>)}</ul></details>
+    </section>
+    <section className="panel planning-live__panel coach-center__long-runs" aria-labelledby="coach-long-runs-title">
+      <h3 id="coach-long-runs-title">Lunghi di corsa · dati osservati</h3>
+      <p>Riepilogo dei lunghi di corsa esplicitamente presenti nel Planning. Distanza, sonno e HRV sono osservazioni descrittive: non generano una valutazione fisiologica né modificano il programma.</p>
+      {longRuns.length ? <ul>{longRuns.map(row => <li key={row.session.id}>
+        <strong>{row.session.session_date} · {row.session.title}</strong>
+        <span>{row.stateLabel}</span>
+        <small>Target {km(row.targetDistanceM)} · attività associata {km(row.activity?.distance_m ?? null)}{row.distanceDifferenceM !== null ? ` · differenza osservata ${row.distanceDifferenceM > 0 ? '+' : ''}${format(row.distanceDifferenceM / 1000)} km` : ''}</small>
+        <small>Contesto dello stesso giorno{row.recoveryContext === 'conflict' ? ' · righe Recovery discordanti' : ''}: sonno {row.sleepHours === null ? 'non disponibile' : `${format(row.sleepHours)} h`} · HRV {row.hrv === null ? 'non disponibile' : format(row.hrv)}{row.recoveryContext === 'unknown' ? ' · giornata non presente nell’archivio caricato' : ''}</small>
+      </li>)}</ul> : <p>Nessun lungo di corsa presente nel ciclo selezionato.</p>}
     </section>
     <section className="panel planning-live__panel coach-center__calendar">
       <h3>Programma ed eseguito</h3>
