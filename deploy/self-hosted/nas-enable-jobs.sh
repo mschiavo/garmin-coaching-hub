@@ -30,26 +30,6 @@ health() {
         case "$state" in 'true false healthy'|'true false none') ;; *) return 1 ;; esac
     done
 }
-sanitize() {
-    python3 - "$1" "$2" <<'PY'
-import re,sys
-src,dst=sys.argv[1:]
-useful=re.compile(r"(?i)^(?:.*\b(?:error|fatal|failed|denied|invalid|tls|ssl|dns|timeout|refused|unauthorized|authentication|committed|sync complete|no new records)\b.*|.*\b(?:activities|metric days)\s*[:=]\s*\d+\s*$)")
-patterns=[(re.compile(r"(?i)\b(?:postgres(?:ql)?|https?)://[^\s'\"]+"),"[URL REDACTED]"),
-          (re.compile(r"\bGCDC_[A-Za-z0-9_-]+"),"[GARMIN KEY REDACTED]"),
-          (re.compile(r"(?i)(password|passwd|secret|token|jwt|api[_ -]?key|authorization|bearer)(\s*[:=]\s*)[^\s,;]+"),r"\1\2[REDACTED]")]
-with open(src,encoding="utf-8",errors="replace") as inp, open(dst,"w",encoding="utf-8") as out:
-    for line in inp:
-        if not useful.search(line): continue
-        for pattern,replacement in patterns: line=pattern.sub(replacement,line)
-        if re.search(r"(?i)(SUPABASE_DATABASE_URL|GARMIN_PERSONAL_API_KEY|POSTGRES_PASSWORD|JWT_SECRET|SERVICE_ROLE_KEY)",line):
-            line="[SENSITIVE LINE SUPPRESSED]\n"
-        line=re.sub(r"\b[A-Z][a-z]+\s+[A-Z][a-z]+\b", "[PERSON REDACTED]", line)
-        out.write(line[:300])
-PY
-    chmod 0600 "$2"
-    chown "$operator:$operator_group" "$2"
-}
 resources_begin() {
     start_available=$(awk '$1=="MemAvailable:" {print $2}' /proc/meminfo)
     start_swap=$(awk '$1=="pswpout" {print $2}' /proc/vmstat)
@@ -80,8 +60,15 @@ observe_job() {
     wait "$pid"
     job_rc=$?
     set -e
-    sanitize "$raw" "$staging/$name-sanitized.log"
-    printf '%s exit=%s\n' "$name" "$job_rc" >> "$staging/$name-sanitized.log"
+    set +e
+    python3 "$staging/sanitize-job-log.py" "$raw" "$staging/$name-sanitized.log" "$name" "$job_rc"
+    sanitizer_rc=$?
+    set -e
+    if [ "$sanitizer_rc" -ne 0 ]; then
+        printf 'job=%s exit=%s\ndiagnostic=sanitizer_failed\n' "$name" "$job_rc" > "$staging/$name-sanitized.log"
+    fi
+    chmod 0600 "$staging/$name-sanitized.log"
+    chown "$operator:$operator_group" "$staging/$name-sanitized.log"
     job_swap_end=$(awk '$1=="pswpout" {print $2}' /proc/vmstat)
     printf 'swapout_pages=%s\n' "$((job_swap_end-job_swap_start))" >> "$staging/resources-$name.log"
     chown "$operator:$operator_group" "$staging/resources-$name.log"
@@ -121,13 +108,16 @@ record "Preflight passed; inventory_auth_allowlist_activities_metrics=$before"
 stage=writer
 resources_begin || stop_with_report "$stage" 'resource or service-health gate'
 raw=$(mktemp "$staging/.writer.XXXXXXXX")
+: > "$staging/writer-sanitized.log"
+chmod 0600 "$staging/writer-sanitized.log"
+chown "$operator:$operator_group" "$staging/writer-sanitized.log"
 set +e
 flock -n "$target/job.lock" sh "$stack/source/deploy/self-hosted/run-writer.sh" "$stack" sync >"$raw" 2>&1 &
 pid=$!
 observe_job writer "$raw" "$pid" || stop_with_report writer 'resource monitor failed'
 set -e
 rm -f "$raw"
-writer_rc=$(tail -n 1 "$staging/writer-sanitized.log" | sed -n 's/.*exit=//p')
+writer_rc=$job_rc
 test "$writer_rc" = 0 || stop_with_report writer 'writer returned nonzero; dashboard kept active'
 after=$(inventory) || stop_with_report writer 'inventory query failed'
 test "$(printf '%s' "$after" | cut -d '|' -f 3)" = "$(printf '%s' "$after" | cut -d '|' -f 5)" || stop_with_report writer 'activity uniqueness check failed'
@@ -139,13 +129,16 @@ record "One writer test passed; inventory_before=$before inventory_after=$after"
 # Backup runs only after the writer released the shared flock lock.
 stage=backup
 raw=$(mktemp "$staging/.backup.XXXXXXXX")
+: > "$staging/backup-sanitized.log"
+chmod 0600 "$staging/backup-sanitized.log"
+chown "$operator:$operator_group" "$staging/backup-sanitized.log"
 set +e
 flock -n "$target/job.lock" sh "$stack/source/deploy/self-hosted/backup.sh" "$stack" "$backup_dir" >"$raw" 2>&1 &
 pid=$!
 observe_job backup "$raw" "$pid" || stop_with_report backup 'resource monitor failed'
 set -e
 rm -f "$raw"
-backup_rc=$(tail -n 1 "$staging/backup-sanitized.log" | sed -n 's/.*exit=//p')
+backup_rc=$job_rc
 test "$backup_rc" = 0 || stop_with_report backup 'backup job failed'
 newest=$(ls -1dt "$backup_dir"/gch-* 2>/dev/null | head -1)
 test -n "$newest" && test -s "$newest/database.dump" && test -s "$newest/SHA256SUMS" || stop_with_report backup 'backup artifact missing'
