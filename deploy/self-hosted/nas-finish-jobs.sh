@@ -12,49 +12,10 @@ stack=$target/stack
 backup_dir=$target/backups
 report=$staging/job-activation-report.txt
 compose() { docker compose --project-directory "$stack" "$@"; }
+. "$staging/container-health-functions.sh"
 record() {
     printf '%s | %s\n' "$(date -u +%FT%TZ)" "$1" >> "$report"
     chown "$operator:$operator_group" "$report"
-}
-inspect_health() {
-    name=$1
-    id=$2
-    format='{{.State.Running}}|{{.State.OOMKilled}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.ExitCode}}'
-    values=$(docker inspect --format "$format" "$id") || { echo "container=$name reason=inspect-failed"; return 1; }
-    set -- $(printf '%s' "$values" | tr '|' ' ')
-    set +e
-    result=$(python3 "$staging/container-health.py" "$name" "$1" "$2" "$3" "$4")
-    rc=$?
-    set -e
-    printf '%s\n' "$result"
-    return "$rc"
-}
-health_status() {
-    result=0
-    for service in db auth rest api-gw web; do
-        id=$(compose ps -q "$service") || { echo "container=$service reason=compose-lookup-failed"; return 1; }
-        [ -n "$id" ] || { echo "container=$service reason=container-missing"; return 1; }
-        if inspect_health "$service" "$id"; then :; else rc=$?; [ "$rc" -eq 2 ] && [ "$result" -eq 0 ] && result=2; [ "$rc" -eq 1 ] && result=1; fi
-    done
-    for name in scoutanalyzer homeassistant; do
-        if inspect_health "$name" "$name"; then :; else rc=$?; [ "$rc" -eq 2 ] && [ "$result" -eq 0 ] && result=2; [ "$rc" -eq 1 ] && result=1; fi
-    done
-    return "$result"
-}
-wait_health() {
-    attempt=1
-    while [ "$attempt" -le 40 ]; do
-        set +e
-        result=$(health_status 2>&1)
-        rc=$?
-        set -e
-        if [ "$rc" -eq 0 ]; then printf '%s\n' "$result"; return 0; fi
-        if [ "$rc" -eq 1 ]; then printf '%s\n' "$result"; return 1; fi
-        sleep 3
-        attempt=$((attempt+1))
-    done
-    printf '%s\n' "$result"
-    return 2
 }
 stop_at() {
     record "STOP stage=$1 reason=$2"
