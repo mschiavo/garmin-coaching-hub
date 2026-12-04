@@ -103,6 +103,8 @@ stage=images
 gzip -dc "$images" | docker load >/dev/null
 docker tag garmin-v43-writer:latest garmin-v43-bootstrap:latest
 docker tag garmin-v43-web:nas garmin-v43-web:latest
+available=$(awk '$1=="MemAvailable:" {print $2}' /proc/meminfo)
+test "$available" -ge 409600
 record 'Tested amd64 images loaded without NAS build'
 
 stage=database
