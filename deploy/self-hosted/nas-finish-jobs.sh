@@ -109,6 +109,16 @@ done
 stability_end=$(awk '$1=="pswpout" {print $2}' /proc/vmstat)
 [ "$((stability_end-stability_swap))" -le 16384 ] || stop_at stability_swap "swapout_pages=$((stability_end-stability_swap))"
 
+web_id=$(compose ps -q web) || stop_at dashboard 'web container lookup failed'
+port_map=$(docker inspect --format '{{json .NetworkSettings.Ports}}' "$web_id") || stop_at dashboard 'web published ports unavailable'
+set +e
+dashboard_url=$(printf '%s' "$port_map" | python3 "$staging/dashboard-endpoint.py" 2>&1)
+endpoint_rc=$?
+set -e
+[ "$endpoint_rc" -eq 0 ] || stop_at dashboard "$dashboard_url"
+curl -fsS --max-time 10 "$dashboard_url" -o /dev/null || stop_at dashboard "HTTP check failed at $dashboard_url"
+record "Dashboard endpoint verified at $dashboard_url"
+
 cat > /etc/cron.d/garmin-coaching-hub <<EOF
 MAILTO=""
 PATH=/var/packages/ContainerManager/target/usr/bin:/usr/syno/bin:/usr/bin:/bin
@@ -119,7 +129,10 @@ chmod 0644 /etc/cron.d/garmin-coaching-hub
 grep -Fq "30 2 * * * root sh $staging/nas-jobs.sh $target sync" /etc/cron.d/garmin-coaching-hub || stop_at scheduling 'sync cron line missing'
 grep -Fq "30 5 * * * root sh $staging/nas-jobs.sh $target backup" /etc/cron.d/garmin-coaching-hub || stop_at scheduling 'backup cron line missing'
 ps -ef | grep -q '[c]rond -n' || stop_at scheduling 'DSM cron daemon not running'
-curl -fsS --max-time 10 http://127.0.0.1:8782/ -o /dev/null || stop_at dashboard 'HTTP check failed after scheduling'
+curl -fsS --max-time 10 "$dashboard_url" -o /dev/null || {
+    rm -f /etc/cron.d/garmin-coaching-hub
+    stop_at dashboard 'HTTP check failed after scheduling'
+}
 record "Cron activated after verified restore; RAM_kib=$available swapout_pages=$((stability_end-stability_swap))"
 record 'Cron follows NAS timezone Europe/Amsterdam, whose current CET/CEST schedule matches Europe/Rome'
 record "Persistent service health: $health_log"
