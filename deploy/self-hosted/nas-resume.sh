@@ -103,9 +103,9 @@ compose exec -T db pg_restore -U supabase_admin -d postgres --clean --if-exists 
 query="SELECT (SELECT count(*) FROM auth.users),(SELECT count(*) FROM dashboard_private.allowed_users),(SELECT count(*) FROM coaching.garmin_activities),(SELECT count(*) FROM coaching.garmin_daily_metrics);"
 actual=$(compose exec -T db psql -X -U supabase_admin -d postgres -Atc "$query" | tr -d '\r')
 test "$actual" = "$(cat "$target/backup/expected-inventory.txt")"
-security=$(compose exec -T db psql -X -U supabase_admin -d postgres -Atc "SELECT (SELECT count(*) FROM pg_class WHERE relnamespace='coaching'::regnamespace AND relname IN ('garmin_activities','garmin_daily_metrics') AND relrowsecurity),NOT has_schema_privilege('gch_writer','planning_private','USAGE'),to_regprocedure('public.dashboard_data()') IS NOT NULL;")
-test "$security" = '2|t|t'
-record "Restore inventory $actual; Garmin RLS and Planning ACL passed"
+security=$(compose exec -T db psql -X -U supabase_admin -d postgres -Atc "SELECT NOT has_schema_privilege('anon','coaching','USAGE'),NOT has_schema_privilege('authenticated','coaching','USAGE'),NOT has_table_privilege('anon','coaching.garmin_activities','SELECT'),NOT has_table_privilege('authenticated','coaching.garmin_activities','SELECT'),NOT has_table_privilege('anon','coaching.garmin_daily_metrics','SELECT'),NOT has_table_privilege('authenticated','coaching.garmin_daily_metrics','SELECT'),NOT has_schema_privilege('gch_writer','planning_private','USAGE'),to_regprocedure('public.dashboard_data()') IS NOT NULL;")
+test "$security" = 't|t|t|t|t|t|t|t'
+record "Restore inventory $actual; direct Garmin ACL and Planning isolation passed"
 
 stage=application
 compose up -d --no-build >/dev/null 2>&1
