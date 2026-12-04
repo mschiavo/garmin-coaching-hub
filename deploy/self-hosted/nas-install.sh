@@ -19,6 +19,22 @@ target=/volume1/docker/garmin-coaching-hub
 report=$staging/report.txt
 preflight=$operator_home/.gch-v43-preflight/Nas-Preflight.sh
 compose() { docker compose --project-directory "$target/stack" "$@"; }
+health_gate() {
+    for container in $baseline_ids $(compose ps -q); do
+        state=$(docker inspect --format '{{.State.Running}} {{.State.OOMKilled}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container")
+        case "$state" in 'true false healthy'|'true false none') ;; *) return 1 ;; esac
+    done
+}
+wait_services() {
+    attempt=1
+    while [ "$attempt" -le 36 ]; do
+        running=$(compose ps -q | wc -l)
+        if [ "$running" -eq 5 ] && health_gate; then return 0; fi
+        sleep 5
+        attempt=$((attempt+1))
+    done
+    return 1
+}
 measure_job() {
     mode=$1
     samples=$target/resource-$mode.log
@@ -108,8 +124,20 @@ test "$available" -ge 409600
 record 'Tested amd64 images loaded without NAS build'
 
 stage=database
-compose up -d --no-build --wait db >/dev/null 2>&1
+compose up -d --no-build db >/dev/null 2>&1
 started=1
+attempt=1
+while [ "$attempt" -le 36 ]; do
+    db_id=$(compose ps -q db)
+    if [ -n "$db_id" ]; then
+        state=$(docker inspect --format '{{.State.Running}} {{.State.OOMKilled}} {{.State.Health.Status}}' "$db_id")
+        if [ "$state" = 'true false healthy' ]; then break; fi
+        case "$state" in 'false '*|'true true '*) exit 1 ;; esac
+    fi
+    sleep 5
+    attempt=$((attempt+1))
+done
+test "$attempt" -le 36
 compose run --rm --no-deps bootstrap python -c 'import os,psycopg; from psycopg import sql; c=psycopg.connect(host="db",dbname="postgres",user="postgres",password=os.environ["GCH_DB_PASSWORD"]); c.execute(sql.SQL("CREATE ROLE gch_writer LOGIN PASSWORD {}").format(sql.Literal(os.environ["GCH_WRITER_PASSWORD"]))); c.commit(); c.close()' >/dev/null 2>&1
 compose exec -T db pg_restore -U supabase_admin -d postgres --clean --if-exists --single-transaction --exit-on-error < "$target/backup/database.dump" >/dev/null 2>&1
 query="SELECT (SELECT count(*) FROM auth.users),(SELECT count(*) FROM dashboard_private.allowed_users),(SELECT count(*) FROM coaching.garmin_activities),(SELECT count(*) FROM coaching.garmin_daily_metrics);"
@@ -121,7 +149,8 @@ test "$security" = '2|t|t'
 record "Restored inventory $actual; Garmin RLS and Planning ACL verified"
 
 stage=application
-compose up -d --no-build --wait >/dev/null 2>&1
+compose up -d --no-build >/dev/null 2>&1
+wait_services
 python3 "$target/stack/source/deploy/self-hosted/smoke.py" "$target/stack" >/dev/null 2>&1
 record 'Frontend, Auth, anonymous denial and RPC smoke passed'
 
@@ -154,9 +183,7 @@ record 'First NAS backup, TOC and checksum verified'
 
 stage=restart
 compose restart >/dev/null 2>&1
-compose up -d --no-build --wait >/dev/null 2>&1
-running=$(compose ps -q | wc -l)
-test "$running" -eq 5
+wait_services
 python3 "$target/stack/source/deploy/self-hosted/smoke.py" "$target/stack" >/dev/null 2>&1
 restart_inventory=$(compose exec -T db psql -X -U supabase_admin -d postgres -Atc "$query" | tr -d '\r')
 test "$restart_inventory" = "$after"
