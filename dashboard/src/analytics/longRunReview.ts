@@ -2,6 +2,9 @@ import type {Archive} from '../dataApi.ts';
 import type {ActivityLink, Session} from '../planning/client.ts';
 import type {PlanningSnapshot} from '../planning/usePlanningSnapshot.ts';
 import {planningDayEvidence} from './planningAdapter.ts';
+import {recoveryDayEvidence, type RecoveryEvidenceState} from './recoveryCoverage.ts';
+
+type RecoveryMeasure = {value: number | null; state: RecoveryEvidenceState};
 
 export type LongRunReviewRow = {
   session: Session;
@@ -10,9 +13,8 @@ export type LongRunReviewRow = {
   activity: Archive['activities'][number] | null;
   targetDistanceM: number | null;
   distanceDifferenceM: number | null;
-  sleepHours: number | null;
-  hrv: number | null;
-  recoveryContext: 'available' | 'partial' | 'unknown' | 'conflict';
+  recovery: {sleep: RecoveryMeasure; hrv: RecoveryMeasure; batteryCharged: RecoveryMeasure; batteryDrained: RecoveryMeasure; stress: RecoveryMeasure};
+  recoveryContext: RecoveryEvidenceState;
 };
 
 /** Summarizes only Planning sessions explicitly typed as running long runs. It makes no training prescription. */
@@ -24,13 +26,6 @@ export function longRunReview(snapshot: PlanningSnapshot, archive: Archive | nul
     bucket.push(link);
     links.set(link.session_id, bucket);
   }
-  const dailyByDate = new Map<string, NonNullable<Archive['daily']>>();
-  for (const row of archive?.daily ?? []) {
-    const bucket = dailyByDate.get(row.date) ?? [];
-    bucket.push(row);
-    dailyByDate.set(row.date, bucket);
-  }
-
   const rows = snapshot.sessions
     .filter(session => session.sport === 'running' && session.session_type.toLowerCase() === 'long' && session.status !== 'cancelled' && session.status !== 'skipped')
     .sort((a, b) => a.session_date.localeCompare(b.session_date) || a.id.localeCompare(b.id))
@@ -72,15 +67,27 @@ export function longRunReview(snapshot: PlanningSnapshot, archive: Archive | nul
       }
       const target = session.target_distance_m === null ? null : Number(session.target_distance_m);
       const distance = activity?.distance_m ?? null;
-      const dailyRows = dailyByDate.get(session.session_date) ?? [];
-      const daily = dailyRows.length === 1 ? dailyRows[0] : null;
-      const hasRecovery = !!daily && (daily.sleep_h !== null || daily.hrv !== null);
+      const evidence = recoveryDayEvidence(archive, session.session_date, today);
+      const measure = (source: string, key: string): RecoveryMeasure => {
+        const item = evidence.find(row => row.source === source);
+        const value = item?.values[key];
+        return {value: typeof value === 'number' ? value : null, state: item?.state ?? 'unknown'};
+      };
+      const recovery = {
+        sleep: measure('sleep', 'sleep_h'), hrv: measure('hrv', 'hrv'),
+        batteryCharged: measure('body_battery', 'bb_charged'), batteryDrained: measure('body_battery', 'bb_drained'),
+        stress: measure('stress', 'stress'),
+      };
+      const recoveryStates = evidence.map(row => row.state);
+      const recoveryContext: RecoveryEvidenceState = recoveryStates.includes('conflict') ? 'conflict' :
+        recoveryStates.includes('partial') ? 'partial' : recoveryStates.includes('available') ? 'available' :
+        recoveryStates.includes('historical') ? 'historical' : recoveryStates.includes('failed') ? 'failed' :
+        recoveryStates.includes('confirmed_empty') ? 'confirmed_empty' : recoveryStates.includes('unsupported') ? 'unsupported' : 'unknown';
       return {
         session, state, stateLabel, activity,
         targetDistanceM: target !== null && Number.isFinite(target) ? target : null,
         distanceDifferenceM: distance !== null && target !== null && Number.isFinite(target) ? distance - target : null,
-        sleepHours: daily?.sleep_h ?? null, hrv: daily?.hrv ?? null,
-        recoveryContext: dailyRows.length > 1 ? 'conflict' as const : hasRecovery ? 'available' as const : daily ? 'partial' as const : 'unknown' as const,
+        recovery, recoveryContext,
       };
     });
   const past = rows.filter(row => row.session.session_date < today);

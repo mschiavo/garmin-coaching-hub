@@ -1,4 +1,4 @@
-import {coachCalendar, decisionBlockReason} from '../src/analytics/coachCenter.ts';
+import {coachCalendar, coachWeekFacts, decisionBlockReason} from '../src/analytics/coachCenter.ts';
 import {efficiency, homogeneousEfficiency} from '../src/analytics/efficiency.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -106,8 +106,43 @@ test('Coach calendar classifies global links and keeps a verified absence distin
   const calendar = coachCalendar(snapshot, archive([verifiedEmpty('2026-11-24')]), '2026-11-27', '2026-11-28');
   assert.equal(calendar.next.id, sessions[2].id);
   assert.equal(calendar.days.find(day => day.date === '2026-11-27').observed[0].association, 'Associata fuori da questo ciclo');
-  assert.equal(calendar.days.find(day => day.date === '2026-11-24').planned[0].state, 'Non associata · copertura verificata');
+  assert.equal(calendar.days.find(day => day.date === '2026-11-24').planned[0].state, 'Nessuna attività rilevata · copertura verificata');
   assert.equal(calendar.days.find(day => day.date === '2026-11-27').planned[0].state, 'Non valutabile');
+  const facts = coachWeekFacts(calendar, '2026-11-28');
+  assert.equal(facts.noActivityVerifiedDays, 1);
+  assert.equal(facts.outsideCycleActivities, 1);
+  assert.equal(facts.unknownCoverageDays, 5);
+});
+
+test('Coach week classifies same-day unlinked runs, unverified associations, and explicit manual completion separately', () => {
+  const day = '2026-11-24';
+  const twoRuns = [{...archive([verifiedEmpty(day)]).activities[0], id: '9010000000000001', date: day},
+    {id: '9010000000000002', date: day, type: 'running', name: 'Synthetic', distance_m: 6000, duration_s: 2000, average_hr: null}];
+  const state = archive([{...verifiedEmpty(day), attempt_state: 'success_with_data', evidence: 'success_with_data', item_count: 2, observed_count: 2, missing_count: 0}]);
+  state.activities = twoRuns;
+  const manual = {...sessions[0], session_date: day, status: 'completed', completion_kind: 'manual'};
+  const completedUnlinked = {...sessions[1], session_date: day, status: 'completed', completion_kind: null};
+  const pendingSession = {...sessions[2], session_date: day};
+  const pendingLink = {...link, session_id: sessions[2].id, verification_state: 'pending'};
+  const calendar = coachCalendar({cycles: [cycle], cycleId: cycle.id, revision: '2', sessions: [manual, completedUnlinked, pendingSession],
+    links: [pendingLink], globalLinks: [pendingLink], decisions: []}, state, day, '2026-11-28');
+  const entry = calendar.days.find(item => item.date === day);
+  assert.deepEqual(entry.planned.map(row => row.state), ['Completamento manuale', 'Completamento dichiarato · link non verificato', 'Associazione non verificata']);
+  assert.equal(entry.observed.length, 2);
+  assert.deepEqual(entry.observed.map(row => row.association), ['Associazione non verificata', 'Senza associazione']);
+  const facts = coachWeekFacts(calendar, '2026-11-28');
+  assert.equal(facts.manual, 1);
+  assert.equal(facts.completedUnverified, 1);
+  assert.equal(facts.unverifiedActivities, 1);
+  assert.equal(facts.unlinkedActivities, 1);
+});
+
+test('Coach week reports duplicate global links as discordant instead of selecting the last association', () => {
+  const day = '2026-11-27';
+  const duplicateLink = {...link, id: 'a98e4552-8c7b-4bb5-9f0c-9aa3bf31c298', session_id: 'other-cycle-session'};
+  const calendar = coachCalendar({cycles: [cycle], cycleId: cycle.id, revision: '2', sessions: [], links: [], globalLinks: [link, duplicateLink], decisions: []}, archive([verifiedEmpty(day)]), day, '2026-11-28');
+  assert.equal(calendar.days.find(item => item.date === day).observed[0].association, 'Associazioni discordanti');
+  assert.equal(coachWeekFacts(calendar, '2026-11-28').conflictingActivities, 1);
 });
 
 test('Coach guards historical, ambiguous timezone, server date and shared precedent before any write', () => {
@@ -143,6 +178,7 @@ test('half-marathon long-run review uses explicit verified links and keeps recov
   ]);
   syntheticArchive.activities.push({id: linkedId, date: linkedDay, type: 'running', name: 'Synthetic long', distance_m: 11800, duration_s: 5000, average_hr: null});
   syntheticArchive.daily.push({date: linkedDay, sleep_h: 7.5, hrv: 48, resting_hr: null, stress: null, bb_charged: null, bb_drained: null, steps: null});
+  for (const source of ['sleep', 'hrv']) syntheticArchive.coverage.push({date: linkedDay, source, attempt_state: 'success_with_data', evidence: 'success_with_data', succeeded_at: `${linkedDay}T23:00:00Z`});
   const rows = [long(1, linkedDay), long(2, '2026-11-22'),
     long(3, '2026-11-24', {completion_kind: 'manual', status: 'completed'}),
     long(4, '2026-11-25'), long(6, '2026-11-26', {status: 'completed'}), long(5, '2026-11-30')];
@@ -153,8 +189,10 @@ test('half-marathon long-run review uses explicit verified links and keeps recov
   const result = longRunReview(snapshot, syntheticArchive, '2026-11-29');
   assert.deepEqual(result.map(row => row.state), ['verified_empty', 'linked', 'manual', 'unknown', 'partial', 'planned']);
   assert.equal(result[1].distanceDifferenceM, -200);
-  assert.equal(result[1].sleepHours, 7.5);
-  assert.equal(result[1].hrv, 48);
+  assert.equal(result[1].recovery.sleep.value, 7.5);
+  assert.equal(result[1].recovery.hrv.value, 48);
+  assert.equal(result[1].recovery.sleep.state, 'available');
+  assert.equal(result[1].recovery.hrv.state, 'available');
   assert.equal(result[1].recoveryContext, 'available');
   assert.equal(result[0].activity, null, 'verified absence is not represented as a missed workout activity');
   assert.equal(result[4].stateLabel, 'Completamento senza associazione verificabile');

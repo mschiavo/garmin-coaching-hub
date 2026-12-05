@@ -6,6 +6,8 @@ import { bestActivities, projectRace } from '../src/analytics/performance.ts';
 import { metrics, recovery, recoveryTrend } from '../src/analytics/recovery.ts';
 import { advancedLoad, loadDistribution } from '../src/analytics/load.ts';
 import { weeklyReport, reportMarkdown } from '../src/analytics/weeklyReport.ts';
+import { coachWeeklyVolume } from '../src/analytics/coachWeekly.ts';
+import { recoveryDayEvidence, recoveryWeekEvidence } from '../src/analytics/recoveryCoverage.ts';
 
 const activity = (date, overrides = {}) => ({ id: 1, date, type: 'running', name: 'Sintetica', distance_m: 10000, duration_s: 3600, average_hr: 150, ...overrides });
 const day = (date, overrides = {}) => ({ date, hrv: 50, resting_hr: 56, sleep_h: 7, stress: 0, bb_charged: 0, bb_drained: 0, steps: null, ...overrides });
@@ -145,4 +147,68 @@ test('weekly report is reproducible and exposes partial and empty weeks', () => 
   assert.equal(empty.partial, true);
   assert.match(reportMarkdown(empty, 'Indisponibile'), /Nessuna corsa registrata/);
   assert.doesNotMatch(reportMarkdown(empty, 'Indisponibile'), /NaN|Infinity/);
+});
+
+test('Coach weekly volume clips to cycle/archive, marks missing coverage or measurements, and keeps verified zero distinct', () => {
+  const requested = {start: '2026-01-05', end: '2026-01-25'};
+  const archive = {
+    activities: [
+      activity('2026-01-06', {distance_m: 8000, duration_s: 3600}),
+      activity('2026-01-13', {distance_m: 10000, duration_s: null}),
+      activity('2026-01-14', {distance_m: null, duration_s: null}),
+    ], daily: [], updated_at: null,
+    metadata: {api_version: 2, schema_version: 34, reliability_version: 1, revision: '1',
+      activities: {min: '2026-01-06', max: '2026-01-14', count: 3}, daily: {min: null, max: null, count: 0},
+      coverage: {min: requested.start, max: requested.end, count: 0}, coverage_status: 'unknown', anomalies: {activities: 0, daily: 0}, updated_at: null},
+    coverage: [], requested, acquired: requested,
+  };
+  const cycle = {id: 'cycle', name: 'synthetic', start_date: requested.start, end_date: requested.end, timezone: 'UTC', status: 'active', revision: '1'};
+  const longRows = [{state: 'linked', session: {session_date: '2026-01-06'}, activity: {distance_m: 8000}}];
+  const full = coachWeeklyVolume(archive, cycle, '2026-01-26', longRows, () => true);
+  assert.equal(full.length, 3);
+  assert.deepEqual([full[0].km, full[0].hours, full[0].runs, full[0].verifiedLongRuns, full[0].verifiedLongKm], [8, 1, 1, 1, 8]);
+  assert.equal(full[1].km, 10, 'available distances remain visible as an observed partial sum');
+  assert.equal(full[1].distanceComplete, false);
+  assert.equal(full[1].durationComplete, false);
+  assert.deepEqual([full[2].km, full[2].hours, full[2].runs], [0, 0, 0]);
+  assert.equal(full[2].distanceComplete, true, 'verified empty week is zero, unlike missing data');
+  const clipped = coachWeeklyVolume(archive, cycle, '2026-01-20', [], () => true);
+  assert.equal(clipped.at(-1).observed.end, '2026-01-19');
+  assert.equal(clipped.at(-1).covered, false, 'current ISO week is partial even with a fully covered observed prefix');
+});
+
+test('weekly Recovery coverage separates confirmed empty, partial, failed, unknown, and historical values', () => {
+  const period = {start: '2026-01-05', end: '2026-01-11'};
+  const archive = {
+    requested: period, acquired: period,
+    daily: [day('2026-01-05', {sleep_h: 7, hrv: null, bb_charged: 35, bb_drained: 42}), day('2026-01-06', {sleep_h: null, hrv: 50})],
+    coverage: [
+      {date: '2026-01-05', source: 'sleep', attempt_state: 'success_with_data', evidence: 'success_with_data', succeeded_at: '2026-01-06T00:00:00Z'},
+      {date: '2026-01-06', source: 'sleep', attempt_state: 'success_empty', evidence: 'success_empty', succeeded_at: '2026-01-07T00:00:00Z'},
+      {date: '2026-01-07', source: 'sleep', attempt_state: 'partial', evidence: null, succeeded_at: null},
+      {date: '2026-01-08', source: 'sleep', attempt_state: 'failed', evidence: null, succeeded_at: null},
+      {date: '2026-01-05', source: 'hrv', attempt_state: 'success_with_data', evidence: 'success_with_data', succeeded_at: '2026-01-06T00:00:00Z'},
+      {date: '2026-01-05', source: 'body_battery', attempt_state: 'success_with_data', evidence: 'success_with_data', succeeded_at: '2026-01-06T00:00:00Z'},
+    ],
+  };
+  const evidence = recoveryWeekEvidence(archive, period, '2026-01-12');
+  const sleep = evidence.find(item => item.source === 'sleep');
+  assert.deepEqual([sleep.counts.available, sleep.counts.confirmed_empty, sleep.counts.partial, sleep.counts.failed, sleep.counts.unknown], [1, 1, 1, 1, 3]);
+  assert.equal(evidence.find(item => item.source === 'hrv').counts.available, 0, 'a value without a same-day successful HRV acquisition is not called current');
+  assert.equal(evidence.find(item => item.source === 'body_battery').counts.available, 1, 'charge and drain are distinct Body Battery measures, not duplicate conflicts');
+  assert.equal(evidence.find(item => item.source === 'daily_summary').counts.historical, 2);
+});
+
+test('daily Recovery keeps stale values visible while marking failed or unknown source verification', () => {
+  const date = '2026-01-05';
+  const archive = {daily: [day(date, {sleep_h: 7, hrv: 48, bb_charged: 32, bb_drained: 41, stress: 0})], coverage: [
+    {date, source: 'sleep', attempt_state: 'failed', evidence: null, succeeded_at: null},
+    {date, source: 'body_battery', attempt_state: 'success_with_data', evidence: 'success_with_data', succeeded_at: `${date}T22:00:00Z`},
+    {date, source: 'stress', attempt_state: 'success_with_data', evidence: 'success_with_data', succeeded_at: `${date}T22:00:00Z`},
+  ]};
+  const evidence = recoveryDayEvidence(archive, date, '2026-01-12');
+  assert.deepEqual(evidence.find(item => item.source === 'sleep'), {source: 'sleep', state: 'failed', values: {sleep_h: 7}});
+  assert.deepEqual(evidence.find(item => item.source === 'hrv'), {source: 'hrv', state: 'historical', values: {hrv: 48}});
+  assert.deepEqual(evidence.find(item => item.source === 'body_battery'), {source: 'body_battery', state: 'available', values: {bb_charged: 32, bb_drained: 41}});
+  assert.deepEqual(evidence.find(item => item.source === 'stress'), {source: 'stress', state: 'available', values: {stress: 0}});
 });

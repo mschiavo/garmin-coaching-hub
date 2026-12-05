@@ -1,7 +1,7 @@
 import type {Archive} from '../../dataApi.ts';
 import type {Cycle} from '../../planning/client.ts';
 import type {PlanningSnapshot} from '../../planning/usePlanningSnapshot.ts';
-import {coachCalendar} from '../../analytics/coachCenter.ts';
+import {coachCalendar, coachWeekFacts} from '../../analytics/coachCenter.ts';
 import {indexCoverage} from '../../analytics/coverage.ts';
 import {cohortKey, efficiency, homogeneousEfficiency} from '../../analytics/efficiency.ts';
 import {lastCompleteWeek, windowEnding} from '../../analytics/dates.ts';
@@ -9,8 +9,12 @@ import {format, weeklyReport} from '../../analytics/weeklyReport.ts';
 import {recovery} from '../../analytics/recovery.ts';
 import {loadTotals} from '../../analytics/load.ts';
 import {longRunReview} from '../../analytics/longRunReview.ts';
+import {coachWeeklyVolume} from '../../analytics/coachWeekly.ts';
+import {recoveryWeekEvidence} from '../../analytics/recoveryCoverage.ts';
+import {color, loadWeekLabel, Plot} from '../../charts.tsx';
 
 const qualityLabels = {verified: 'Verificata', historical: 'Evidenza storica', conflict: 'Discordante', partial: 'Parziale', unknown: 'Sconosciuta'};
+const recoveryLabels: Record<string, string> = {available: 'acquisizione conclusa', confirmed_empty: 'assenza confermata', partial: 'parziale o giornata in corso', failed: 'ultimo tentativo fallito', unsupported: 'fonte non supportata', unknown: 'copertura sconosciuta', historical: 'dato presente non verificato', conflict: 'discordante', not_due: 'giorno futuro'};
 
 export function CoachOverview({archive, loading, snapshot, cycle, today, day, timezone}: {
   archive: Archive | null; loading: boolean; snapshot: PlanningSnapshot; cycle: Cycle | null;
@@ -31,7 +35,13 @@ export function CoachOverview({archive, loading, snapshot, cycle, today, day, ti
   const daily = archive ? loadTotals(archive.activities, {start: day, end: day}, covered) : null;
   const signals = recovery(archive?.daily ?? [], windowEnding(day, 28));
   const longRuns = longRunReview(snapshot, archive, today);
+  const allLongRuns = longRunReview(snapshot, archive, today, 52);
+  const weekFacts = coachWeekFacts(calendar, today);
+  const weeklyVolume = coachWeeklyVolume(archive, cycle, today, allLongRuns, covered);
+  const weeklyRecovery = recoveryWeekEvidence(archive, {start: calendar.start, end: calendar.end}, today);
   const km = (metres: number | null) => metres === null ? 'non disponibile' : `${format(metres / 1000)} km`;
+  const recoveryValue = (measure: {value: number | null; state: string}, unit = '') => measure.value === null
+    ? `non disponibile · ${recoveryLabels[measure.state]}` : `${format(measure.value)}${unit} · ${recoveryLabels[measure.state]}`;
 
   return <>
     <div className="planning-live__grid">
@@ -51,6 +61,20 @@ export function CoachOverview({archive, loading, snapshot, cycle, today, day, ti
         {cycle && <p>Fuso del ciclo: {cycle.timezone}{cycle.timezone !== timezone && ' · diverso dall’archivio, decisioni sospese'}</p>}
       </section>
     </div>
+    <section className="panel planning-live__panel coach-center__weekly-summary" aria-labelledby="coach-week-summary-title">
+      <h3 id="coach-week-summary-title">Riepilogo coach · settimana ISO</h3>
+      <p>{calendar.start} — {calendar.end} · {calendar.end < today ? 'settimana conclusa' : 'settimana in corso'}{weekly?.partial || !weekly?.totals.complete ? ' · periodo parziale o copertura non verificata' : ' · periodo verificato'}</p>
+      <p><strong>Planning:</strong> {weekFacts.planned} pianificate · {weekFacts.linked} associate e verificate · {weekFacts.manual} completamenti manuali · {weekFacts.completedUnverified} completamenti senza link verificabile · {weekFacts.unlinkedSameDay} con attività presenti ma non associate · {weekFacts.sessionConflicts} con evidenze discordanti · {weekFacts.sessionUncertain} non valutabili.</p>
+      <p><strong>Attività registrate:</strong> {weekly?.totals.runs ?? 0} corse nella finestra osservata. <strong>Associazioni:</strong> {weekFacts.unlinkedActivities} attività senza link · {weekFacts.outsideCycleActivities} link fuori dal ciclo · {weekFacts.unverifiedActivities} non verificati · {weekFacts.conflictingActivities} discordanti.</p>
+      <p><strong>Copertura:</strong> {weekFacts.noActivityVerifiedDays} giorni passati senza attività rilevata con copertura verificata · {weekFacts.unknownCoverageDays} giorni con copertura parziale, storica o sconosciuta.</p>
+      <p><strong>Volume registrato:</strong> {format(weekly?.totals.km)} km · {format(weekly?.totals.hours)} h · {weekly?.totals.distanceCount ?? 0}/{weekly?.totals.runs ?? 0} distanze e {weekly?.totals.durationCount ?? 0}/{weekly?.totals.runs ?? 0} durate disponibili{weekly?.partial || !weekly?.totals.complete ? ' · somma non rappresenta una settimana completa verificata' : ''}.</p>
+      <p><strong>Lunghi associati:</strong> {weeklyVolume.find(row => row.week === calendar.start)?.verifiedLongRuns ?? 0} con associazione verificata nella settimana selezionata. Nessuna attività viene classificata come lungo in base alla sola distanza.</p>
+      <details className="coach-center__recovery-coverage"><summary>Copertura Recovery per fonte · contesto descrittivo</summary>
+        <p>La disponibilità simultanea di metriche e allenamenti non dimostra un rapporto causale né definisce la prontezza atletica.</p>
+        <ul>{weeklyRecovery.map(item => <li key={item.source}><strong>{({sleep: 'Sonno', hrv: 'HRV', body_battery: 'Body Battery', stress: 'Stress', daily_summary: 'Daily summary'} as Record<string, string>)[item.source]}</strong>: {item.counts.available}/{item.days} giorni con dato e acquisizione conclusa · {item.counts.confirmed_empty} assenze confermate · {item.counts.partial + item.counts.failed + item.counts.conflict} parziali, falliti o discordanti · {item.counts.historical} dato storico non verificato · {item.counts.unknown} sconosciuti.</li>)}</ul>
+        {weeklyRecovery.every(item => item.days === 0) && <p>Nessuna giornata Recovery confrontabile nella finestra acquisita.</p>}
+      </details>
+    </section>
     <section className="panel planning-live__panel">
       <h3>Settimana ISO</h3>
       <p>{calendar.start} — {calendar.end} · {calendar.end >= today ? 'Aperta' : 'Conclusa'}{!weekly || weekly.partial || !weekly.totals.complete ? ' · evidenze parziali' : ''}</p>
@@ -64,6 +88,23 @@ export function CoachOverview({archive, loading, snapshot, cycle, today, day, ti
         {' · '}baseline {format(signal.baseline)} ({signal.baselineCount}/28 giorni)
       </li>)}</ul></details>
     </section>
+    <section className="panel planning-live__panel coach-center__volume" aria-labelledby="coach-volume-title">
+      <h3 id="coach-volume-title">Volume di corsa nel ciclo</h3>
+      <p>Settimane ISO del ciclo e dell’archivio selezionati. Le somme mostrano solo le registrazioni presenti; ogni settimana con finestra incompleta o metriche mancanti resta marcata come parziale.</p>
+      {weeklyVolume.some(row => row.km !== null) && <Plot title="Distanza settimanale osservata" subtitle="Blu = settimana completa verificata · ambra = somma parziale o copertura non verificata" data={weeklyVolume.map(row => ({week: row.week, label: loadWeekLabel(row.week), verifiedKm: row.distanceComplete ? row.km : null, partialKm: row.distanceComplete ? null : row.km, runs: row.runs, partial: row.partial}))} series={[{key: 'verifiedKm', name: 'Verificata', color: color.blue}, {key: 'partialKm', name: 'Parziale / ignota', color: color.amber}]} kind="bar" height={230} meta={{x: 'Settimana ISO (lunedì)', y: 'Distanza registrata (km)', unit: 'km', zero: true}}/>}
+      {!weeklyVolume.some(row => row.km !== null) && <p role="status">La distanza settimanale non è valutabile nella finestra acquisita.</p>}
+      {weeklyVolume.length > 0 && <details><summary>Dettaglio settimanale di volume, uscite e lunghi</summary>
+        <div className="coach-center__volume-mobile">{weeklyVolume.map(row => <article key={row.week}><h4>Settimana dal {row.week}</h4><dl>
+          <div><dt>Distanza registrata</dt><dd>{format(row.km)} km{!row.distanceComplete && row.km !== null ? ' · parziale' : ''}</dd></div>
+          <div><dt>Uscite</dt><dd>{row.runs}</dd></div>
+          <div><dt>Durata registrata</dt><dd>{format(row.hours)} h{!row.durationComplete && row.hours !== null ? ' · parziale' : ''}</dd></div>
+          <div><dt>Lunghi associati verificati</dt><dd>{row.verifiedLongRuns} · {format(row.verifiedLongKm)} km</dd></div>
+          <div><dt>Copertura</dt><dd>{row.covered && row.distanceComplete && row.durationComplete ? 'Settimana completa verificata' : `Parziale o sconosciuta · ${row.observed.start} — ${row.observed.end}`}</dd></div>
+        </dl></article>)}</div>
+        <div className="v4-table-scroll coach-center__volume-desktop"><table><caption>Attività di corsa per settimana ISO nel ciclo selezionato</caption><thead><tr><th scope="col">Settimana dal</th><th scope="col">Distanza registrata</th><th scope="col">Uscite</th><th scope="col">Durata registrata</th><th scope="col">Lunghi associati verificati</th><th scope="col">Copertura</th></tr></thead><tbody>{weeklyVolume.map(row => <tr key={row.week}><th scope="row">{row.week}</th><td>{format(row.km)} km{!row.distanceComplete && row.km !== null ? ' · parziale' : ''}</td><td>{row.runs}</td><td>{format(row.hours)} h{!row.durationComplete && row.hours !== null ? ' · parziale' : ''}</td><td>{row.verifiedLongRuns} · {format(row.verifiedLongKm)} km</td><td>{row.covered && row.distanceComplete && row.durationComplete ? 'Settimana completa verificata' : `Parziale o sconosciuta · ${row.observed.start} — ${row.observed.end}`}</td></tr>)}</tbody></table></div>
+      </details>}
+      {weeklyVolume.length === 0 && <p>Nessuna settimana confrontabile tra ciclo selezionato e archivio acquisito.</p>}
+    </section>
     <section className="panel planning-live__panel coach-center__long-runs" aria-labelledby="coach-long-runs-title">
       <h3 id="coach-long-runs-title">Lunghi di corsa · dati osservati</h3>
       <p>Riepilogo dei lunghi di corsa esplicitamente presenti nel Planning. Distanza, sonno e HRV sono osservazioni descrittive: non generano una valutazione fisiologica né modificano il programma.</p>
@@ -71,7 +112,8 @@ export function CoachOverview({archive, loading, snapshot, cycle, today, day, ti
         <strong>{row.session.session_date} · {row.session.title}</strong>
         <span>{row.stateLabel}</span>
         <small>Target {km(row.targetDistanceM)} · attività associata {km(row.activity?.distance_m ?? null)}{row.distanceDifferenceM !== null ? ` · differenza osservata ${row.distanceDifferenceM > 0 ? '+' : ''}${format(row.distanceDifferenceM / 1000)} km` : ''}</small>
-        <small>Contesto dello stesso giorno{row.recoveryContext === 'conflict' ? ' · righe Recovery discordanti' : ''}: sonno {row.sleepHours === null ? 'non disponibile' : `${format(row.sleepHours)} h`} · HRV {row.hrv === null ? 'non disponibile' : format(row.hrv)}{row.recoveryContext === 'unknown' ? ' · giornata non presente nell’archivio caricato' : ''}</small>
+        <small>Contesto dello stesso giorno · non causale: sonno {recoveryValue(row.recovery.sleep, ' h')} · HRV {recoveryValue(row.recovery.hrv, ' ms')}</small>
+        <details><summary>Body Battery e stress · {recoveryLabels[row.recoveryContext] ?? 'copertura sconosciuta'}</summary><p>Caricata {recoveryValue(row.recovery.batteryCharged)} · scaricata {recoveryValue(row.recovery.batteryDrained)} · stress {recoveryValue(row.recovery.stress)}</p></details>
       </li>)}</ul> : <p>Nessun lungo di corsa presente nel ciclo selezionato.</p>}
     </section>
     <section className="panel planning-live__panel coach-center__calendar">
