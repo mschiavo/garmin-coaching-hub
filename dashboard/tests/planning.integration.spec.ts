@@ -82,7 +82,7 @@ test('authenticated Planning creates, reloads, links Garmin activity and applies
   await expect(page.getByRole('button', {name: 'Approva modifica'})).toBeEnabled();
   const coach = await openCoach(page);
   await coach.getByLabel('Ciclo Coach').selectOption({label: `${cycleName} · ${start} — ${end}`});
-  await expect(coach.getByRole('heading', {name: 'Settimana ISO'})).toBeVisible();
+  await expect(coach.getByRole('heading', {name: 'Settimana ISO', exact: true})).toBeVisible();
   await expect(coach.getByText(`Qualità futura ${id}`, {exact: true}).first()).toBeVisible();
   await coach.getByLabel('Data del report').fill(localDay(-1));
   await expect(coach.getByText('Report storico in sola lettura.', {exact: true})).toBeVisible();

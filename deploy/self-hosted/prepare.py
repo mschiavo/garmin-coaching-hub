@@ -46,6 +46,8 @@ def main():
     root.mkdir(mode=0o700)
     compose = yaml.safe_load(fetch("docker-compose.yml"))
     services = {name: compose["services"][name] for name in SERVICES}
+    # Match the specialist GitHub gate: PostgREST 16.6 maps SQLSTATE class 40 to RPC errors.
+    services["rest"]["image"] = "public.ecr.aws/supabase/postgrest:v16.6"
     for service in services.values():
         service.pop("container_name", None)
         service.pop("ports", None)
