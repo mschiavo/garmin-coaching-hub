@@ -48,7 +48,8 @@ export function coachCalendar(snapshot: PlanningSnapshot, archive: Archive | nul
       const links = linksBySession.get(session.id) ?? [];
       const activity = links.length === 1 ? stored.get(links[0].activity_id) : undefined;
       let state = 'Non valutabile';
-      if (session.status === 'cancelled' || session.status === 'skipped') state = session.status === 'cancelled' ? 'Annullata' : 'Saltata';
+      if (session.sport === 'rest' || session.session_type === 'rest') state = session.title.toLowerCase().includes('indisponibilità') ? 'Indisponibilità programmata' : 'Riposo previsto';
+      else if (session.status === 'cancelled' || session.status === 'skipped') state = session.status === 'cancelled' ? 'Annullata' : 'Saltata';
       else if (links.length > 1) state = 'Associazioni multiple';
       else if (links.length && links[0].verification_state !== 'verified') state = 'Associazione non verificata';
       else if (links.length && (!activity || status === 'conflict')) state = 'Associazione con dati discordanti o non caricati';
@@ -69,13 +70,13 @@ export function coachCalendar(snapshot: PlanningSnapshot, archive: Archive | nul
     });
     return {date, planned, observed, status, reason};
   });
-  return {start, end, days, next: sessions.find(row => row.status === 'planned' && row.session_date >= day),
+  return {start, end, days, next: sessions.find(row => row.sport !== 'rest' && row.session_type !== 'rest' && row.status === 'planned' && row.session_date >= day),
     comparable: inside(day, archive?.acquired ?? {start: '', end: ''})};
 }
 
 export function coachWeekFacts(calendar: ReturnType<typeof coachCalendar>, today: string) {
   const days = calendar.days;
-  const sessions = days.flatMap(day => day.planned);
+  const sessions = days.flatMap(day => day.planned).filter(row => row.session.sport !== 'rest' && row.session.session_type !== 'rest');
   const observed = days.flatMap(day => day.observed);
   const sessionState = (state: string) => sessions.filter(row => row.state === state).length;
   return {

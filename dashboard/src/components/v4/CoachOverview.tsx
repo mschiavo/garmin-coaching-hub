@@ -1,6 +1,7 @@
 import type {Archive} from '../../dataApi.ts';
 import type {Cycle} from '../../planning/client.ts';
 import type {PlanningSnapshot} from '../../planning/usePlanningSnapshot.ts';
+import type {AthleteGoal} from '../../analytics/coaching.ts';
 import {coachCalendar, coachWeekFacts} from '../../analytics/coachCenter.ts';
 import {indexCoverage} from '../../analytics/coverage.ts';
 import {cohortKey, efficiency, homogeneousEfficiency} from '../../analytics/efficiency.ts';
@@ -16,12 +17,15 @@ import {color, loadWeekLabel, Plot} from '../../charts.tsx';
 const qualityLabels = {verified: 'Verificata', historical: 'Evidenza storica', conflict: 'Discordante', partial: 'Parziale', unknown: 'Sconosciuta'};
 const recoveryLabels: Record<string, string> = {available: 'acquisizione conclusa', confirmed_empty: 'assenza confermata', partial: 'parziale o giornata in corso', failed: 'ultimo tentativo fallito', unsupported: 'fonte non supportata', unknown: 'copertura sconosciuta', historical: 'dato presente non verificato', conflict: 'discordante', not_due: 'giorno futuro'};
 
-export function CoachOverview({archive, loading, snapshot, cycle, today, day, timezone}: {
+export function CoachOverview({archive, loading, snapshot, cycle, goal, today, day, timezone}: {
   archive: Archive | null; loading: boolean; snapshot: PlanningSnapshot; cycle: Cycle | null;
+  goal: AthleteGoal|null;
   today: string; day: string; timezone: string;
 }) {
   const calendar = coachCalendar(snapshot, archive, day, today);
   const selected = calendar.days.find(item => item.date === day)!;
+  const selectedWorkouts=selected.planned.filter(item=>item.session.sport!=='rest'&&item.session.session_type!=='rest');
+  const selectedRest=selected.planned.filter(item=>item.session.sport==='rest'||item.session.session_type==='rest');
   const covered = indexCoverage(archive, today);
   const lastWeek = lastCompleteWeek(day, day);
   const comparison = homogeneousEfficiency(efficiency(archive?.activities ?? []), lastWeek,
@@ -42,25 +46,42 @@ export function CoachOverview({archive, loading, snapshot, cycle, today, day, ti
   const km = (metres: number | null) => metres === null ? 'non disponibile' : `${format(metres / 1000)} km`;
   const recoveryValue = (measure: {value: number | null; state: string}, unit = '') => measure.value === null
     ? `non disponibile · ${recoveryLabels[measure.state]}` : `${format(measure.value)}${unit} · ${recoveryLabels[measure.state]}`;
+  const goalValue=goal===null?null:goal.kind==='race'
+    ? `${Math.floor((goal.target??0)/3600)}h ${String(Math.floor(((goal.target??0)%3600)/60)).padStart(2,'0')}m`
+    : goal.kind==='distance'&&goal.unit==='m'?`${format((goal.target??0)/1000)} km`
+    : `${format(goal.target)} ${goal.unit}`;
 
   return <>
     <div className="planning-live__grid">
       <section className="panel planning-live__panel">
         <h3>Riepilogo del giorno</h3>
         <p>{day} · {timezone} · {day === today ? 'Giornata in corso' : 'Report storico'}</p>
+        {goal&&<p><strong>Obiettivo atleta:</strong> {goalValue}{goal.targetDate?` entro ${goal.targetDate}`:''} · {goal.provenance}</p>}
         <p>{loading ? 'Archivio in aggiornamento.' : !archive?.metadata ? 'Evidenze V2 indisponibili.' : !calendar.comparable ? 'Giornata fuori dalla finestra acquisita.' : `Copertura attività: ${qualityLabels[selected.status]}.`}</p>
         {day < today && <p>{selected.reason}</p>}
-        <p>{selected.planned.length} sedute nel programma · {selected.observed.length} attività osservate</p>
+        <p>{selectedWorkouts.length} sedute nel programma · {selectedRest.length ? `${selectedRest.length} riposo/indisponibilità` : 'nessun riposo pianificato'} · {selected.observed.length} attività osservate</p>
+        {selected.planned.length > 0 && <ul className="coach-center__today-sessions">{selected.planned.map(({session,state}) =>
+          <li key={session.id}><strong>{session.title}</strong> · {state}
+            {session.sport !== 'rest' && session.target_distance_m && <small> · {format(Number(session.target_distance_m)/1000)} km</small>}
+            {session.sport !== 'rest' && session.target_duration_s && <small> · {format(Number(session.target_duration_s)/60)} min</small>}
+            {session.description && session.sport !== 'rest' && <small>{session.description}</small>}
+          </li>)}</ul>}
         <p>{archive?.updated_at ? `Ultima sincronizzazione: ${new Date(archive.updated_at).toLocaleString('it-IT', {timeZone: timezone})}` : 'Sincronizzazione sconosciuta'}</p>
         {archive?.acquired && <p>Archivio acquisito {archive.acquired.start} — {archive.acquired.end} · revisione {archive.metadata?.revision}</p>}
         {daily && calendar.comparable && <p>{format(daily.km)} km · {format(daily.hours)} h di corsa{daily.distanceComplete && daily.durationComplete ? '' : ' · metriche parziali o mancanti'}</p>}
       </section>
       <section className="panel planning-live__panel">
         <h3>Prossimo allenamento</h3>
-        {calendar.next ? <p><strong>{calendar.next.title}</strong><br/>{calendar.next.session_date} · {calendar.next.sport}</p> : <p>Nessuna seduta successiva nel ciclo.</p>}
+        {calendar.next ? <><p><strong>{calendar.next.title}</strong><br/>{calendar.next.session_date} · {calendar.next.sport}
+          {calendar.next.target_distance_m && <span> · {format(Number(calendar.next.target_distance_m)/1000)} km</span>}
+          {calendar.next.target_duration_s && <span> · {format(Number(calendar.next.target_duration_s)/60)} min</span>}</p>
+          {calendar.next.description && <p className="coach-center__workout-description">{calendar.next.description}</p>}
+        </> : <p>Nessuna seduta successiva nel ciclo.</p>}
         {cycle && <p>Fuso del ciclo: {cycle.timezone}{cycle.timezone !== timezone && ' · diverso dall’archivio, decisioni sospese'}</p>}
       </section>
     </div>
+    <details className="coach-center__insights">
+      <summary>Analisi, carico, Recovery e calendario · evidenze e limiti</summary>
     <section className="panel planning-live__panel coach-center__weekly-summary" aria-labelledby="coach-week-summary-title">
       <h3 id="coach-week-summary-title">Riepilogo coach · settimana ISO</h3>
       <p>{calendar.start} — {calendar.end} · {calendar.end < today ? 'settimana conclusa' : 'settimana in corso'}{weekly?.partial || !weekly?.totals.complete ? ' · periodo parziale o copertura non verificata' : ' · periodo verificato'}</p>
@@ -134,5 +155,6 @@ export function CoachOverview({archive, loading, snapshot, cycle, today, day, ti
           <li key={activity.id}>{activity.name ?? activity.type ?? 'Attività Garmin'} · {association}</li>)}</ul>
       </article>)}
     </section>
+    </details>
   </>;
 }

@@ -1,0 +1,306 @@
+import { isRun, validDate } from './dates.ts';
+import type { Archive } from '../dataApi.ts';
+
+export const PLAN_GENERATOR_VERSION = 'gch-plan/0.2.0';
+export const WEEKDAYS = ['Lunedì', 'Martedì', 'Mercoledì', 'Giovedì', 'Venerdì', 'Sabato', 'Domenica'] as const;
+export type RaceDistance = '5k' | '10k' | 'half_marathon' | 'marathon' | 'general';
+export type RacePriority = 'primary' | 'preparation' | 'test';
+export type GoalRace = { id: string; name: string; date: string; distance: RaceDistance; priority: RacePriority; targetTimeSeconds: number | null };
+export type PreparationConfig = {
+  name: string;
+  goal: RaceDistance;
+  startDate: string;
+  mainRace: GoalRace | null;
+  races: GoalRace[];
+  timezone: string;
+  sessionsPerWeek: number;
+  availableDays: number[];
+  preferredDays: number[];
+  unavailableDays: number[];
+  unavailablePeriods: { startDate: string; endDate: string }[];
+  longRunDay: number;
+  maxSessionMinutes: number | null;
+  weeklyVolumeCapM: number | null;
+  restrictions: string;
+};
+export type BaselineEvidence = {
+  weeklyDistanceM: number | null;
+  completeWeekCount: number;
+  source: 'verified_archive' | 'athlete_reported' | 'missing';
+  recentLongestRunM: number | null;
+  recentLongestRunDays: number | null;
+  recoveryCoverage: 'complete' | 'partial' | 'unknown';
+  observedPerformance: { distanceM: number; durationS: number; source: string } | null;
+};
+export type PlannedBlock = { label: 'easy' | 'long' | 'quality' | 'race' | 'rest'; title: string; durationMinutes: number | null; distanceM: number | null; intensity: string; instructions: string[] };
+export type ProposedWorkout = { id: string; date: string; weekStart: string; type: PlannedBlock['label']; title: string; purpose: string; distanceM: number | null; durationMinutes: number | null; intensity: string; warmup: string | null; main: string; cooldown: string | null; notes: string; source: 'observed' | 'athlete_input' | 'derived'; };
+export type ProposedWeek = { number: number; start: string; end: string; phase: string; targetDistanceM: number | null; targetSessions: number; note: string; workouts: ProposedWorkout[] };
+export type PlanValidationIssue = { code: string; message: string; field?: string };
+export type GeneratedPlan = { status: 'ready' | 'needs_input' | 'invalid'; algorithmVersion: string; proposalKey: string | null; startDate: string; endDate: string; goal: RaceDistance; goalAssessment: string; warnings: string[]; missing: string[]; issues: PlanValidationIssue[]; weeks: ProposedWeek[]; };
+
+const distanceM: Record<RaceDistance, number | null> = { '5k': 5000, '10k': 10000, half_marathon: 21097.5, marathon: 42195, general: null };
+const idPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
+const DAY = 86400000;
+const isoDay = (date: string) => {
+  const d = new Date(`${date}T12:00:00Z`);
+  return Number.isNaN(d.getTime()) ? NaN : (d.getUTCDay() || 7);
+};
+const shift = (date: string, days: number) => {
+  const d = new Date(`${date}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + days); return d.toISOString().slice(0, 10);
+};
+const monday = (date: string) => shift(date, 1 - isoDay(date));
+const finitePositive = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
+const sortedUniqueDays = (days: number[]) => [...new Set(days)].sort((a,b) => a-b);
+const stableHash = (value: string) => {
+  let hash = 2166136261;
+  for (let i=0; i<value.length; i++) { hash ^= value.charCodeAt(i); hash = Math.imul(hash, 16777619); }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+};
+
+export function parseGoalTime(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (!/^\d{1,3}:[0-5]\d(?::[0-5]\d)?$/.test(trimmed)) return null;
+  const parts = trimmed.split(':').map(Number);
+  const seconds = parts.length === 2 ? parts[0] * 3600 + parts[1] * 60 : parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return seconds > 0 ? seconds : null;
+}
+
+export function validatePreparation(config: PreparationConfig): PlanValidationIssue[] {
+  const issues: PlanValidationIssue[] = [];
+  if (!config.name.trim() || config.name.length > 120) issues.push({code:'NAME_INVALID', message:'Inserisci un nome del ciclo entro 120 caratteri.', field:'name'});
+  if (!validDate(config.startDate)) issues.push({code:'START_DATE_INVALID', message:'La data iniziale non è valida.', field:'startDate'});
+  if (!['5k','10k','half_marathon','marathon','general'].includes(config.goal)) issues.push({code:'GOAL_INVALID', message:'Obiettivo sportivo non valido.', field:'goal'});
+  try { new Intl.DateTimeFormat('en', {timeZone: config.timezone}); } catch { issues.push({code:'TIMEZONE_INVALID', message:'Fuso orario IANA non valido.', field:'timezone'}); }
+  if (!Number.isInteger(config.sessionsPerWeek) || config.sessionsPerWeek < 2 || config.sessionsPerWeek > 5) issues.push({code:'SESSIONS_INVALID', message:'Scegli da 2 a 5 allenamenti settimanali.', field:'sessionsPerWeek'});
+  const allDays = [...config.availableDays, ...config.preferredDays, ...config.unavailableDays];
+  if (allDays.some(day => !Number.isInteger(day) || day < 1 || day > 7)) issues.push({code:'WEEKDAY_INVALID', message:'I giorni devono usare la settimana ISO, da lunedì a domenica.'});
+  if (new Set(config.availableDays).size !== config.availableDays.length || new Set(config.preferredDays).size !== config.preferredDays.length || new Set(config.unavailableDays).size !== config.unavailableDays.length) issues.push({code:'WEEKDAY_DUPLICATE', message:'Ogni giorno può essere selezionato una sola volta.'});
+  for (const period of config.unavailablePeriods) {
+    if (!validDate(period.startDate) || !validDate(period.endDate) || period.startDate > period.endDate) issues.push({code:'UNAVAILABLE_PERIOD_INVALID',message:'Un periodo di indisponibilità ha date non valide o invertite.'});
+    if (validDate(period.startDate) && validDate(config.startDate) && period.endDate < config.startDate) issues.push({code:'UNAVAILABLE_PERIOD_BEFORE_START',message:'Un periodo di indisponibilità termina prima della preparazione.'});
+    if (validDate(period.startDate) && validDate(period.endDate) && validDate(config.mainRace?.date ?? '') && period.startDate > config.mainRace!.date) issues.push({code:'UNAVAILABLE_PERIOD_AFTER_RACE',message:'Un periodo di indisponibilità inizia dopo la gara principale.'});
+  }
+  const available = new Set(config.availableDays);
+  if (config.availableDays.some(day => config.unavailableDays.includes(day))) issues.push({code:'DAY_CONFLICT', message:'Un giorno non può essere sia disponibile sia indisponibile.'});
+  if (config.preferredDays.some(day => !available.has(day))) issues.push({code:'PREFERENCE_UNAVAILABLE', message:'I giorni preferiti devono essere anche disponibili.'});
+  if (Number.isInteger(config.sessionsPerWeek) && config.sessionsPerWeek > available.size) issues.push({code:'SESSIONS_EXCEED_DAYS', message:'Il numero di sedute supera i giorni disponibili.'});
+  if (config.mainRace && (config.mainRace.distance !== config.goal || config.mainRace.priority !== 'primary')) issues.push({code:'MAIN_RACE_MISMATCH', message:'La gara principale deve corrispondere all’obiettivo selezionato.'});
+  const races = [...(config.mainRace ? [config.mainRace] : []), ...config.races];
+  const seen = new Set<string>();
+  for (const race of races) {
+    if (!idPattern.test(race.id) || !race.name.trim() || race.name.length > 160 || !validDate(race.date) || !['5k','10k','half_marathon','marathon'].includes(race.distance) || !['primary','preparation','test'].includes(race.priority)) {
+      issues.push({code:'RACE_INVALID', message:'Una gara contiene campi non validi.'}); continue;
+    }
+    if (race.date < config.startDate) issues.push({code:'RACE_BEFORE_START', message:`La gara “${race.name}” precede l’inizio della preparazione.`});
+    const key = `${race.date}:${race.id}`;
+    if (seen.has(key)) issues.push({code:'RACE_DUPLICATE', message:'Una gara è stata inserita più volte.'});
+    seen.add(key);
+    const planningEnd=config.mainRace?.date ?? (validDate(config.startDate)?shift(config.startDate,83):'');
+    if(planningEnd&&race.date>planningEnd) issues.push({code:'RACE_AFTER_PLAN',message:`La gara “${race.name}” è successiva alla fine del programma.`});
+    if(config.unavailablePeriods.some(period=>validDate(period.startDate)&&validDate(period.endDate)&&race.date>=period.startDate&&race.date<=period.endDate)) issues.push({code:'RACE_DURING_UNAVAILABILITY',message:`La gara “${race.name}” cade in un periodo di indisponibilità.`});
+    if (race.targetTimeSeconds !== null && (!Number.isSafeInteger(race.targetTimeSeconds) || race.targetTimeSeconds <= 0)) issues.push({code:'TARGET_TIME_INVALID', message:`Il tempo obiettivo per “${race.name}” non è valido.`});
+  }
+  if (new Set(races.map(race => race.date)).size !== races.length) issues.push({code:'RACE_DATE_DUPLICATE', message:'Non inserire più di una gara nella stessa data.'});
+  if (new Set(races.map(race => race.id)).size !== races.length) issues.push({code:'RACE_ID_DUPLICATE', message:'Ogni gara deve avere un identificativo distinto.'});
+  if (config.longRunDay < 1 || config.longRunDay > 7 || !available.has(config.longRunDay)) issues.push({code:'LONG_RUN_DAY_INVALID', message:'Il giorno del lungo deve essere disponibile.'});
+  if (config.maxSessionMinutes !== null && (!Number.isInteger(config.maxSessionMinutes) || config.maxSessionMinutes < 15 || config.maxSessionMinutes > 360)) issues.push({code:'MAX_DURATION_INVALID', message:'La durata massima deve essere tra 15 e 360 minuti.'});
+  if (config.weeklyVolumeCapM !== null && (!finitePositive(config.weeklyVolumeCapM) || config.weeklyVolumeCapM > 250000)) issues.push({code:'VOLUME_CAP_INVALID', message:'Il limite settimanale inserito non è valido.'});
+  if (config.restrictions.length > 1000) issues.push({code:'RESTRICTIONS_TOO_LONG', message:'Il testo delle limitazioni supera 1000 caratteri.'});
+  return issues;
+}
+
+function goalAssessment(config: PreparationConfig, evidence: BaselineEvidence): string {
+  const race = config.mainRace;
+  if (!race?.targetTimeSeconds) return 'Non è stato indicato un tempo obiettivo. Il piano non inventa un ritmo gara.';
+  if (!evidence.observedPerformance) return 'Il tempo obiettivo è registrato come preferenza. Non ci sono prove comparabili sufficienti per valutarne la plausibilità.';
+  if (evidence.observedPerformance.distanceM !== distanceM[race.distance]) return 'È disponibile una prestazione osservata su un’altra distanza: non viene estrapolato un tempo gara.';
+  if (race.targetTimeSeconds < evidence.observedPerformance.durationS) return 'L’obiettivo è più ambizioso della prestazione osservata sulla stessa distanza. Resta invariato e richiede una revisione dell’atleta; il piano non forza ritmi più veloci.';
+  return 'Il tempo obiettivo non è più veloce della prestazione osservata sulla stessa distanza. La singola prestazione non garantisce il risultato.';
+}
+
+function chooseDays(config: PreparationConfig): number[] {
+  const available = sortedUniqueDays(config.availableDays);
+  const preferred = config.preferredDays.filter(day => available.includes(day));
+  const order = [config.longRunDay, ...preferred.filter(day => day !== config.longRunDay), ...available.filter(day => !preferred.includes(day) && day !== config.longRunDay)];
+  return order.slice(0, config.sessionsPerWeek).sort((a,b)=>a-b);
+}
+
+function phaseFor(weekNumber: number, total: number, raceDistance: RaceDistance, taperStartWeek: number | null): string {
+  if (taperStartWeek !== null && weekNumber >= taperStartWeek) return 'Taper pre-gara · da revisionare';
+  if (total < 6) return 'Periodo breve · revisione necessaria';
+  return raceDistance === 'general' ? 'Continuità' : 'Base ancorata allo storico';
+}
+
+export function generatePlan(config: PreparationConfig, evidence: BaselineEvidence, today: string): GeneratedPlan {
+  const issues = validatePreparation(config);
+  if (!validDate(today)) issues.push({code:'TODAY_INVALID', message:'La data di riferimento non è valida.'});
+  const endDate = config.mainRace?.date ?? shift(config.startDate, 83);
+  const warnings: string[] = [];
+  const missing: string[] = [];
+  if (issues.length) return {status:'invalid', algorithmVersion:PLAN_GENERATOR_VERSION, proposalKey:null, startDate:config.startDate, endDate, goal:config.goal, goalAssessment:'', warnings, missing, issues, weeks:[]};
+  if (!validDate(endDate) || config.startDate > endDate) return {status:'invalid', algorithmVersion:PLAN_GENERATOR_VERSION, proposalKey:null, startDate:config.startDate, endDate, goal:config.goal, goalAssessment:'', warnings, missing, issues:[{code:'PERIOD_INVALID', message:'L’intervallo della preparazione non è valido.'}], weeks:[]};
+  if (evidence.recoveryCoverage !== 'complete') warnings.push('Copertura Recovery incompleta: i valori non vengono usati per aumentare l’intensità.');
+  if (config.restrictions.trim()) warnings.push('Hai indicato limitazioni o periodi di stop: il piano richiede una revisione esplicita prima dell’approvazione.');
+  if (config.mainRace && config.mainRace.date < shift(today, 14)) warnings.push('Mancano meno di 14 giorni alla gara principale: il taper non può essere ricostruito dal solo archivio. Il piano è solo una bozza da revisionare.');
+  if (config.mainRace && config.mainRace.date >= shift(today, 14)) warnings.push('La fase pre-gara è evidenziata, ma non viene applicata una riduzione standard del volume: il taper richiede revisione dell’atleta o dati personali verificati.');
+  const weeksOfEvidence = evidence.completeWeekCount;
+  let baseM = evidence.weeklyDistanceM;
+  let baseSource: ProposedWorkout['source'] = 'observed';
+  if (evidence.source === 'verified_archive' && weeksOfEvidence < 3) {
+    baseM = null;
+    missing.push('Volume settimanale tipico: servono almeno tre settimane complete verificate oppure una stima inserita dall’atleta.');
+  }
+  if (baseM === null || !finitePositive(baseM)) {
+    missing.push('Volume settimanale attuale in metri, se lo storico non offre tre settimane complete.');
+    const unique = [...new Set(missing)];
+    return {status:'needs_input', algorithmVersion:PLAN_GENERATOR_VERSION, proposalKey:null, startDate:config.startDate, endDate, goal:config.goal, goalAssessment:goalAssessment(config,evidence), warnings, missing:unique, issues:[], weeks:[]};
+  }
+  if (evidence.source === 'athlete_reported') { baseSource = 'athlete_input'; warnings.push('Il volume iniziale deriva dalla stima dell’atleta, non da una copertura Garmin verificata.'); }
+  if (evidence.recoveryCoverage !== 'complete') warnings.push('Il programma mantiene intensità non specificate finché la copertura non consente una valutazione descrittiva affidabile.');
+  const weeklyTarget = Math.min(baseM, config.weeklyVolumeCapM ?? Number.POSITIVE_INFINITY);
+  if (config.weeklyVolumeCapM !== null && config.weeklyVolumeCapM < baseM) warnings.push('Il volume previsto è limitato dal tetto settimanale indicato dall’atleta.');
+  let longRunM = evidence.recentLongestRunM;
+  let longSource: ProposedWorkout['source'] = 'observed';
+  if (!finitePositive(longRunM)) {
+    missing.push('Distanza del lungo recente: forniscila se non è disponibile nello storico Garmin.');
+    return {status:'needs_input', algorithmVersion:PLAN_GENERATOR_VERSION, proposalKey:null, startDate:config.startDate, endDate, goal:config.goal, goalAssessment:goalAssessment(config,evidence), warnings, missing, issues:[], weeks:[]};
+  }
+  if (evidence.recentLongestRunDays === null || evidence.recentLongestRunDays > 30 || evidence.recoveryCoverage !== 'complete') {
+    warnings.push('La massima distanza recente non ha copertura completa degli ultimi 30 giorni: il coach non aumenta il lungo.');
+  }
+  if (longRunM > weeklyTarget) {
+    warnings.push('Lungo osservato e volume settimanale sono discordanti o troppo concentrati. Il piano non ripartisce il carico automaticamente.');
+    return {status:'needs_input', algorithmVersion:PLAN_GENERATOR_VERSION, proposalKey:null, startDate:config.startDate, endDate, goal:config.goal, goalAssessment:goalAssessment(config,evidence), warnings, missing:['Conferma la distanza del lungo recente e il volume settimanale prima di generare la bozza.'], issues:[], weeks:[]};
+  }
+  const days = chooseDays(config);
+  if (days.length !== config.sessionsPerWeek || !days.includes(config.longRunDay)) return {status:'invalid', algorithmVersion:PLAN_GENERATOR_VERSION, proposalKey:null, startDate:config.startDate, endDate, goal:config.goal, goalAssessment:'', warnings, missing, issues:[{code:'SCHEDULE_CONFLICT', message:'Non è possibile inserire le sedute richieste nei giorni disponibili.'}], weeks:[]};
+  const totalWeeks = Math.ceil((Date.parse(`${endDate}T12:00:00Z`) - Date.parse(`${config.startDate}T12:00:00Z`) + DAY) / (7 * DAY));
+  if (totalWeeks > 52) warnings.push('La preparazione supera un anno: il programma è suddiviso per settimane ma richiede revisioni periodiche prima dell’uso.');
+  const race = config.mainRace;
+  const taperStartDate = race ? shift(race.date, -13) : null;
+  const taperStartWeek = taperStartDate ? Math.max(1, Math.ceil((Date.parse(`${taperStartDate}T12:00:00Z`) - Date.parse(`${config.startDate}T12:00:00Z`)) / (7*DAY)) + 1) : null;
+  const races = [...(config.mainRace ? [config.mainRace] : []), ...config.races].sort((a,b)=>a.date.localeCompare(b.date));
+  const weeks: ProposedWeek[] = [];
+  let date = config.startDate;
+  let weekNumber = 1;
+  while (date <= endDate) {
+    const weekStart = monday(date);
+    const weekEnd = shift(weekStart, 6);
+    const activeStart = date;
+    const activeEnd = weekEnd < endDate ? weekEnd : endDate;
+    let weekDays = days.map(day => ({day, date: shift(activeStart, (day - isoDay(activeStart) + 7) % 7)})).filter(item => item.date >= activeStart && item.date <= activeEnd && !config.unavailablePeriods.some(period => item.date >= period.startDate && item.date <= period.endDate));
+    const weekRaces = races.filter(item => item.date >= activeStart && item.date <= activeEnd);
+    const phase = phaseFor(weekNumber,totalWeeks,config.goal,taperStartWeek);
+    const taper = phase.startsWith('Taper pre-gara');
+    // Do not infer a taper percentage from generic physiology rules. Keep the
+    // observed-volume anchor and make the pre-race phase an explicit review.
+    const targetWeek = weeklyTarget;
+    const raceDistanceWeek = weekRaces.reduce((sum,r)=>sum+(distanceM[r.distance]??0),0);
+    const availableTrainingVolume = Math.max(0, targetWeek - raceDistanceWeek);
+    const raceDates=new Set(weekRaces.map(item=>item.date));
+    weekDays=weekDays.filter(item=>!raceDates.has(item.date));
+    if(weekDays.length<config.sessionsPerWeek){
+      const selected=new Set(weekDays.map(item=>item.date));
+      const alternatives=sortedUniqueDays([...config.preferredDays,...config.availableDays]);
+      for(const day of alternatives){
+        const candidate=shift(activeStart,(day-isoDay(activeStart)+7)%7);
+        if(candidate<activeStart||candidate>activeEnd||selected.has(candidate)||raceDates.has(candidate)||config.unavailablePeriods.some(period=>candidate>=period.startDate&&candidate<=period.endDate))continue;
+        weekDays.push({day,date:candidate});selected.add(candidate);if(weekDays.length>=config.sessionsPerWeek)break;
+      }
+    }
+    const nonRaceDays = weekDays;
+    const longDate = (nonRaceDays.find(item => item.day === config.longRunDay)??nonRaceDays[0])?.date ?? null;
+    const otherTrainingDays = nonRaceDays.filter(item => item.day !== config.longRunDay);
+    const workouts: ProposedWorkout[] = [];
+    for (const event of weekRaces) {
+      const target = distanceM[event.distance];
+      workouts.push({id:`event:${event.id}:${event.date}`,date:event.date,weekStart,type:'race',title:event.priority==='primary'?'Gara obiettivo':event.priority==='test'?'Test gara':'Gara di preparazione',purpose:`Evento ${event.name}; priorità ${event.priority}.`,distanceM:target,durationMinutes:event.targetTimeSeconds===null?null:Math.round(event.targetTimeSeconds/60),intensity:'Non prescritta',warmup:null,main:`Distanza evento ${target} m; il tempo indicato resta un obiettivo, non un ritmo prescritto.`,cooldown:null,notes:'Gara inserita dall’atleta; nessuna seduta viene collegata automaticamente a Garmin.',source:'athlete_input'});
+    }
+    if (longDate) {
+      const d = longRunM;
+      if (d > 0) workouts.push({id:`plan:${weekNumber}:${longDate}:long`,date:longDate,weekStart,type:'long',title:'Corsa lunga facile',purpose:'Continuità aerobica sulla distanza già osservata.',distanceM:Math.round(d),durationMinutes:null, intensity:'Facile · ritmo o zona non prescritti',warmup:'Avvio progressivo, senza target di ritmo.',main:`Corsa continua fino a ${Math.round(d)} m; riduci o interrompi se non rispecchia le tue condizioni.` ,cooldown:'Defaticamento facile.',notes:'Distanza ancorata al massimo recente; nessun incremento automatico del lungo.',source:longSource});
+    }
+    const otherTarget = Math.max(0, availableTrainingVolume - (longDate ? longRunM : 0));
+    const each = otherTrainingDays.length ? otherTarget / otherTrainingDays.length : 0;
+    otherTrainingDays.forEach(item=>{
+      if (each <= 0) return;
+      const title = 'Corsa facile';
+      const distance = Math.round(each);
+      workouts.push({id:`plan:${weekNumber}:${item.date}:easy`,date:item.date,weekStart,type:'easy',title,purpose:'Mantenere continuita senza intensita dedotta.',distanceM:distance,durationMinutes:null,intensity:'Facile - ritmo o zona non prescritti',warmup:'Avvio progressivo, senza target di ritmo.',main:`Corsa facile fino a circa ${distance} m, adattando la durata alle tue condizioni.`,cooldown:'Defaticamento facile.',notes:config.maxSessionMinutes===null?'Durata non stimata: manca un ritmo verificato per convertirla.':`La durata effettiva non e prescritta; rispetta il limite atleta di ${config.maxSessionMinutes} minuti.`,source:baseSource});
+    });
+    workouts.sort((a,b)=>a.date.localeCompare(b.date)||a.id.localeCompare(b.id));
+    for (let dayDate=activeStart; dayDate<=activeEnd; dayDate=shift(dayDate,1)) {
+      if (workouts.some(workout=>workout.date===dayDate)) continue;
+      const unavailable=config.unavailablePeriods.some(period=>dayDate>=period.startDate&&dayDate<=period.endDate);
+      workouts.push({id:`plan:${weekNumber}:${dayDate}:rest`,date:dayDate,weekStart,type:'rest',title:unavailable?'Indisponibilità programmata':'Riposo',purpose:unavailable?'Periodo di indisponibilità indicato dall’atleta.':'Recupero previsto dal calendario.',distanceM:null,durationMinutes:null,intensity:'Riposo',warmup:null,main:unavailable?'Nessun allenamento pianificato.':'Nessuna seduta prevista.',cooldown:null,notes:'Il riposo non è un allenamento mancato e non genera sedute da recuperare.',source:'athlete_input'});
+    }
+    workouts.sort((a,b)=>a.date.localeCompare(b.date)||a.id.localeCompare(b.id));
+    const sum = workouts.reduce((n,w)=>n+(w.distanceM??0),0);
+    const trainingCount=workouts.filter(w=>w.type!=='rest').length;
+    weeks.push({number:weekNumber,start:weekStart,end:activeEnd,phase,targetDistanceM:sum||null,targetSessions:trainingCount,note:taper?'Fase pre-gara evidenziata; nessuna riduzione standard del volume applicata. Definisci e verifica il taper prima di approvare.':`Volume settimanale ancorato allo storico (${Math.round(weeklyTarget)} m); nessuna progressione automatica senza evidenza.`,workouts});
+    date = shift(activeEnd,1); weekNumber++;
+  }
+  const perSessionCeiling = evidence.recentLongestRunM;
+  if (perSessionCeiling !== null && weeks.some(week => week.workouts.some(workout => workout.type !== 'race' && workout.distanceM !== null && workout.distanceM > perSessionCeiling))) {
+    warnings.push('La ripartizione proposta supera la distanza massima osservata negli ultimi 30 giorni. Il piano si astiene: rivedi frequenza o volume con l’atleta.');
+    return {status:'needs_input',algorithmVersion:PLAN_GENERATOR_VERSION,proposalKey:null,startDate:config.startDate,endDate,goal:config.goal,goalAssessment:goalAssessment(config,evidence),warnings,missing:['Rivedi il volume settimanale o aggiungi giorni di allenamento: la proposta supera la massima distanza recente per singola seduta.'],issues:[],weeks:[]};
+  }
+  if (evidence.source === 'verified_archive' && evidence.completeWeekCount < 6) warnings.push('Storico inferiore a sei settimane complete: volume mantenuto sul valore osservato; la capacità di preparazione non è inferibile.');
+  if (race && race.date < shift(today, 42)) warnings.push('Meno di sei settimane alla gara: la bozza non può attestare una preparazione adeguata; richiede revisione dell’atleta.');
+  const canonical = JSON.stringify({v:PLAN_GENERATOR_VERSION,config:{...config,races:[...config.races].sort((a,b)=>a.date.localeCompare(b.date))},evidence});
+  const proposalKey = `${PLAN_GENERATOR_VERSION}:${stableHash(canonical)}:${stableHash(canonical.split('').reverse().join(''))}`;
+  return {status:'ready',algorithmVersion:PLAN_GENERATOR_VERSION,proposalKey,startDate:config.startDate,endDate,goal:config.goal,goalAssessment:goalAssessment(config,evidence),warnings,missing:[],issues:[],weeks};
+}
+
+
+const median = (values: number[]) => {
+  const sorted = [...values].sort((a,b)=>a-b);
+  if (!sorted.length) return null;
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+};
+const coveredAttempt = (archive: Archive, date: string, source: string) => archive.coverage.some(row =>
+  row.date === date && row.source === source && (row.attempt_state === 'success_with_data' || row.attempt_state === 'success_empty'));
+
+/** Derives only verified complete-week facts; a missing coverage row never means a rest day. */
+export function extractBaselineEvidence(archive: Archive, today: string, reportedWeeklyDistanceM: number | null = null,
+  reportedLongestRunM: number | null = null): BaselineEvidence {
+  if (!validDate(today)) return {weeklyDistanceM:null,completeWeekCount:0,source:'missing',recentLongestRunM:null,recentLongestRunDays:null,recoveryCoverage:'unknown',observedPerformance:null};
+  const coveredDates = new Set(archive.coverage.filter(row => row.source === 'activities' &&
+    (row.attempt_state === 'success_with_data' || row.attempt_state === 'success_empty')).map(row => row.date));
+  const fullWeeks: string[] = [];
+  for (let offset = 7; offset <= 91; offset += 7) {
+    const weekStart = monday(shift(today, -offset));
+    const weekEnd = shift(weekStart, 6);
+    if (weekEnd >= today || fullWeeks.includes(weekStart)) continue;
+    if (Array.from({length:7},(_,i)=>shift(weekStart,i)).every(day=>coveredDates.has(day))) fullWeeks.push(weekStart);
+    if (fullWeeks.length >= 12) break;
+  }
+  fullWeeks.sort((a,b)=>b.localeCompare(a));
+  const weekDistances = fullWeeks.slice(0,6).map(weekStart => {
+    const weekEnd = shift(weekStart,6);
+    return archive.activities.filter(activity => isRun(activity) && activity.date >= weekStart && activity.date <= weekEnd)
+      .reduce((sum,activity)=>sum+(activity.distance_m ?? 0),0);
+  });
+  const archiveWeekly = fullWeeks.length >= 3 && weekDistances.length >= 3 ? median(weekDistances) : null;
+  const source: BaselineEvidence['source'] = archiveWeekly !== null ? 'verified_archive'
+    : reportedWeeklyDistanceM && reportedWeeklyDistanceM > 0 ? 'athlete_reported' : 'missing';
+  const weeklyDistanceM = archiveWeekly ?? (reportedWeeklyDistanceM && reportedWeeklyDistanceM > 0 ? reportedWeeklyDistanceM : null);
+  const runRows = archive.activities.filter(activity => isRun(activity) && activity.distance_m !== null && activity.distance_m > 0 && activity.date <= today);
+  const recentStart = shift(today,-30);
+  const recentRuns = runRows.filter(activity=>activity.date >= recentStart);
+  const allRecentDaysCovered = Array.from({length:30},(_,i)=>shift(recentStart,i)).every(day=>coveredDates.has(day));
+  const recentLongestRunM = allRecentDaysCovered && recentRuns.length ? Math.max(...recentRuns.map(row=>row.distance_m!)) : reportedLongestRunM;
+  const longestDate = allRecentDaysCovered ? recentRuns.find(row=>row.distance_m===recentLongestRunM)?.date ?? null : null;
+  const recoverySources = ['sleep','hrv','body_battery','stress','daily_summary'];
+  const recoveryDays = Array.from({length:7},(_,i)=>shift(today,-7+i));
+  const recoveryCoverage: BaselineEvidence['recoveryCoverage'] = recoveryDays.every(day=>recoverySources.every(sourceName=>coveredAttempt(archive,day,sourceName)))
+    ? 'complete' : archive.coverage.some(row=>recoverySources.includes(row.source)) ? 'partial' : 'unknown';
+  const performanceCandidates = runRows.filter(row => row.date >= shift(today,-90) && row.distance_m !== null && row.duration_s !== null && row.duration_s > 0)
+    .sort((a,b)=>(b.distance_m??0)-(a.distance_m??0));
+  const observedPerformance = performanceCandidates.length ? {distanceM:performanceCandidates[0].distance_m!,durationS:performanceCandidates[0].duration_s!,source:'verified Garmin activity; same-distance comparison only'} : null;
+  return {weeklyDistanceM,completeWeekCount:fullWeeks.length,source,recentLongestRunM,recentLongestRunDays:longestDate ? Math.max(0,Math.floor((Date.parse(`${today}T12:00:00Z`)-Date.parse(`${longestDate}T12:00:00Z`))/DAY)) : null,
+    recoveryCoverage,
+    observedPerformance};
+}

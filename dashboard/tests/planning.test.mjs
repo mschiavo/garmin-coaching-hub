@@ -27,6 +27,10 @@ test('Planning client validates DTOs, preserves bigint text, pages and aborts re
   };
   const page = await createPlanningClient(rpc, signal()).listCycles();
   assert.equal(page.rows.length, 2); assert.equal(calls.length, 2); assert.equal(calls[1][1].p_cursor, 'opaque-cursor');
+  const goal={id:'a98e4552-8c7b-4bb5-9f0c-9aa3bf31c299',cycle_id:cycle.id,scope:'race',metric:'race_time',target:'7200.00',unit:'s',direction:'lower_is_better',start_date:'2026-11-21',end_date:'2026-12-05',timezone:'Europe/Rome',event_name:'Synthetic',status:'active',revision:'1'};
+  const goalPage=await createPlanningClient(async(name,args)=>({data:{revision:'8',rows:[goal]},error:null}),signal()).listCycleGoals(cycle.id,'8');
+  assert.equal(goalPage.rows[0].target,'7200.00');
+  await assert.rejects(createPlanningClient(async()=>({data:{revision:'8',rows:[{...goal,cycle_id:'b98e4552-8c7b-4bb5-9f0c-9aa3bf31c201'}]},error:null}),signal()).listCycleGoals(cycle.id,'8'),error=>error instanceof PlanningError&&error.kind==='invalid');
   const linkResponse = { revision: '9', link };
   const linked = await createPlanningClient(async () => ({ data: linkResponse, error: null }), signal()).linkActivity(sessions[0].id, '9010000000000001', '8');
   assert.equal(linked.link.activity_id, '9010000000000001');
@@ -73,6 +77,36 @@ test('coach adapter requires verified complete coverage and explicit activity li
   assert.equal(adaptPlanningToCoaching(cycle, [sessions[0], { ...sessions[1], session_type: 'tempo-unknown' }], [], archive(sufficient), '2026-11-28').status, 'abstain');
   assert.equal(adaptPlanningToCoaching(cycle, sessions, [{ ...link, activity_id: '9223372036854775808' }], archive(sufficient), '2026-11-28').status, 'abstain');
   assert.equal(applicableSessionChange({ status: 'abstain', reason: 'missing', limitations: [] }), null);
+});
+
+test('coach adapter uses an owned active race goal with provenance and does not infer a goal from the cycle title',()=>{
+  const goal={id:'a98e4552-8c7b-4bb5-9f0c-9aa3bf31c299',cycle_id:cycle.id,scope:'race',metric:'race_time',target:'7200',unit:'s',direction:'lower_is_better',start_date:cycle.start_date,end_date:cycle.end_date,timezone:cycle.timezone,event_name:'Mezza sintetica',status:'active',revision:'1'};
+  const linked=adaptPlanningToCoaching(cycle,sessions,[link],archive([verifiedEmpty('2026-11-21')]),'2026-11-28',[goal]);
+  assert.equal(linked.status,'ready');
+  if(linked.status==='ready'){
+    assert.deepEqual(linked.input.goal,{id:goal.id,kind:'race',target:7200,unit:'s',targetDate:goal.end_date,provenance:'Obiettivo atleta · RPC Planning V4.6 · race · Mezza sintetica'});
+  }
+  const absent=adaptPlanningToCoaching(cycle,sessions,[link],archive([verifiedEmpty('2026-11-21')]),'2026-11-28');
+  assert.equal(absent.status,'ready');
+  if(absent.status==='ready')assert.equal(absent.input.goal,null);
+  const raceSession={...sessions[3],session_type:'race',title:'Gara obiettivo'};
+  const withEvent=adaptPlanningToCoaching(cycle,sessions.map((row,index)=>index===3?raceSession:row),[link],archive([verifiedEmpty('2026-11-21')]),'2026-11-28',[goal]);
+  assert.equal(withEvent.status,'ready');
+  if(withEvent.status==='ready')assert.ok(withEvent.input.workouts.every(workout=>workout.id!==raceSession.id));
+});
+
+test('explicit rest and unavailability rows are visible in calendar but excluded from missed-workout and next-session logic',()=>{
+  const rest={...session(5,'2026-11-24','rest','Indisponibilità programmata'),sport:'rest'};
+  const snapshot={cycles:[cycle],cycleId:cycle.id,revision:'2',sessions:[rest,sessions[1],sessions[2]],links:[],globalLinks:[],decisions:[]};
+  const calendar=coachCalendar(snapshot,archive([verifiedEmpty('2026-11-24')]),'2026-11-24','2026-11-28');
+  assert.ok(calendar.days.find(day=>day.date==='2026-11-24').planned.some(row=>row.state==='Indisponibilità programmata'));
+  assert.equal(calendar.next.id,sessions[1].id);
+  const assessed=adaptPlanningToCoaching(cycle,[rest,sessions[0],sessions[1],sessions[2]],[],archive([verifiedEmpty('2026-11-21'),verifiedEmpty('2026-11-24')]),'2026-11-28');
+  assert.equal(assessed.status,'ready');
+  if(assessed.status==='ready'){
+    assert.ok(assessed.input.workouts.every(workout=>workout.kind!=='rest'));
+    assert.equal(assessed.assessment.sessions.missedVerified,2);
+  }
 });
 
 test('only conflicts on past session dates invalidate the planning assessment', () => {

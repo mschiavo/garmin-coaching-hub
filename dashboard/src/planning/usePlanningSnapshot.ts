@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {createPlanningClient, PlanningError, type ActivityLink, type Cycle, type DecisionRow, type PlanningRpc, type Session} from './client.ts';
+import {createPlanningClient, PlanningError, type ActivityLink, type Cycle, type CycleGoal, type DecisionRow, type MatchSuggestion, type PlanningRpc, type Session} from './client.ts';
 
 export type PlanningSnapshot = {
   revision: string;
@@ -9,6 +9,8 @@ export type PlanningSnapshot = {
   links: ActivityLink[];
   globalLinks: ActivityLink[];
   decisions: DecisionRow[];
+  matchSuggestions: MatchSuggestion[];
+  goals: CycleGoal[];
 };
 
 export function usePlanningSnapshot(rpc: PlanningRpc) {
@@ -42,8 +44,10 @@ export function usePlanningSnapshot(rpc: PlanningRpc) {
       const sessions = cycleId ? await api.listSessions({p_cycle_id: cycleId}) : null;
       const globalLinks = await api.listLinks(null, cycles.revision);
       const decisions = await api.listDecisions(cycles.revision);
+      const suggestions = await api.listMatchSuggestions(cycles.revision);
+      const goals = await api.listCycleGoals(cycleId || null, cycles.revision);
       if ((sessions && (sessions.revision !== cycles.revision || sessions.rows.some(row => row.cycle_id !== cycleId))) ||
-          globalLinks.revision !== cycles.revision || decisions.revision !== cycles.revision) {
+          globalLinks.revision !== cycles.revision || decisions.revision !== cycles.revision || suggestions.revision !== cycles.revision || goals.revision !== cycles.revision) {
         throw new PlanningError('conflict', 'Il piano è cambiato durante il caricamento. Ricaricalo.');
       }
       const sessionIds = new Set(sessions?.rows.map(row => row.id));
@@ -51,7 +55,7 @@ export function usePlanningSnapshot(rpc: PlanningRpc) {
       selected.current = cycleId;
       setSnapshot({
         revision: cycles.revision, cycles: cycles.rows, cycleId, sessions: sessions?.rows ?? [],
-        links: globalLinks.rows.filter(row => sessionIds.has(row.session_id)), globalLinks: globalLinks.rows, decisions: decisions.rows,
+        links: globalLinks.rows.filter(row => sessionIds.has(row.session_id)), globalLinks: globalLinks.rows, decisions: decisions.rows, matchSuggestions:suggestions.rows, goals:goals.rows,
       });
     } catch (reason) {
       if (!signal.aborted) {

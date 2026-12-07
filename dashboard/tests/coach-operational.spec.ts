@@ -2,6 +2,7 @@ import {test, expect} from '@playwright/test';
 
 test('Coach Center mostra proposta deterministica e persiste solo il rifiuto esplicito', async ({page}) => {
   await page.goto('/tests/coach-operational-preview.html');
+  await page.getByText('Analisi, carico, Recovery e calendario · evidenze e limiti').click();
   const proposal = page.getByRole('heading', {name: 'Valutazione e proposta del giorno'}).locator('xpath=../../..');
   await expect(proposal).toContainText('Rivedere una seduta futura');
   await expect(proposal).toContainText('2 sedute pianificate non risultano associate');
@@ -19,6 +20,7 @@ test('Coach Center mostra proposta deterministica e persiste solo il rifiuto esp
 
 test('Coach Center richiede conferma esplicita prima di applicare una modifica approvata', async ({page}) => {
   await page.goto('/tests/coach-operational-preview.html');
+  await page.getByText('Analisi, carico, Recovery e calendario · evidenze e limiti').click();
   const proposal = page.getByRole('heading', {name: 'Valutazione e proposta del giorno'}).locator('xpath=../../..');
   let prompt = '';
   page.once('dialog', async dialog => { prompt = dialog.message(); await dialog.accept(); });

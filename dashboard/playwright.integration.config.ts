@@ -4,12 +4,15 @@ const url = process.env.VITE_SUPABASE_URL;
 const key = process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
 const legacyUrl = 'http://127.0.0.1:54321';
 const planningUrl = 'http://127.0.0.1:54331';
-if ((url !== legacyUrl && url !== planningUrl) || !key) {
+const proxyMode = process.env.GCH_E2E_FRONTEND_PROXY === 'true';
+const proxyUrl = 'http://127.0.0.1:4179';
+if ((!proxyMode && url !== legacyUrl && url !== planningUrl) || (proxyMode && url !== proxyUrl) || !key) {
   throw new Error('Refusing non-local Supabase integration target');
 }
 
-const testMatch = ['**/supabase.integration.spec.ts'];
-if (url === planningUrl) testMatch.push('**/planning.integration.spec.ts');
+const coachOnly = proxyMode && process.env.GCH_E2E_ONLY_COACH === 'true';
+const testMatch = coachOnly ? ['**/planning.integration.spec.ts'] : ['**/supabase.integration.spec.ts'];
+if (!coachOnly && (url === planningUrl || proxyMode)) testMatch.push('**/planning.integration.spec.ts');
 
 export default defineConfig({
   testDir: './tests',
@@ -26,11 +29,12 @@ export default defineConfig({
     video: 'off',
   },
   webServer: {
-    command: 'npm run preview -- --host 127.0.0.1 --port 4179 --strictPort',
+    command: proxyMode ? 'npm run dev -- --host 127.0.0.1 --port 4179 --strictPort' : 'npm run preview -- --host 127.0.0.1 --port 4179 --strictPort',
     env: {
       VITE_SUPABASE_URL: url,
       VITE_SUPABASE_PUBLISHABLE_KEY: key,
       VITE_GARMIN_TIMEZONE: 'Europe/Rome',
+      GCH_E2E_FRONTEND_PROXY: proxyMode ? 'true' : '',
     },
     url: 'http://127.0.0.1:4179/',
     reuseExistingServer: false,

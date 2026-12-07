@@ -7,6 +7,7 @@ import { usePlanningSnapshot } from '../../planning/usePlanningSnapshot.ts';
 import { monday } from '../../analytics/dates.ts';
 import { CoachOverview } from './CoachOverview.tsx';
 import { decisionBlockReason } from '../../analytics/coachCenter.ts';
+import { AutonomousPlanBuilder } from './AutonomousPlanBuilder.tsx';
 
 type Props = {
   rpc: PlanningRpc; archive: Archive | null; today: string; timezone: string;
@@ -23,7 +24,7 @@ export function PlanningWorkspace({ rpc, archive, today, timezone, archiveLoadin
   const referenceDate = coach ? day : today;
   const currentCycle = state?.cycles.find(cycle => cycle.id === state.cycleId) ?? null;
   const currentSession = state?.sessions.find(session => session.id === selectedSessionId) ?? state?.sessions[0] ?? null;
-  const analysis = currentCycle && archive && state ? adaptPlanningToCoaching(currentCycle, state.sessions, state.links, archive, referenceDate) : null;
+  const analysis = currentCycle && archive && state ? adaptPlanningToCoaching(currentCycle, state.sessions, state.links, archive, referenceDate,state.goals) : null;
   const applicable = analysis ? applicableSessionChange(analysis) : null;
   const archiveActivities = archive?.activities ?? [];
   const proposal = analysis?.status === 'ready' ? analysis.assessment.proposals[0] : undefined;
@@ -100,7 +101,10 @@ export function PlanningWorkspace({ rpc, archive, today, timezone, archiveLoadin
         <button type="button" className="outline" onClick={() => setReportDate(null)}>Oggi</button>
         <button type="button" className="outline" disabled={busy} onClick={() => void load()}>Ricarica piano</button>
       </div>
-      <CoachOverview archive={archive} loading={archiveLoading} snapshot={state} cycle={currentCycle} today={today} day={day} timezone={timezone}/>
+      <CoachOverview archive={archive} loading={archiveLoading} snapshot={state} cycle={currentCycle} goal={analysis?.status==='ready'?analysis.input.goal:null} today={today} day={day} timezone={timezone}/>
+      <AutonomousPlanBuilder rpc={rpc} archive={archive} today={today} timezone={timezone} apiRevision={state.revision}
+        unavailable={busy||archiveLoading} hasActivePlan={state.cycles.some(item=>item.status==='active')} onApproved={cycleId=>select(cycleId)}/>
+      {state.matchSuggestions.length>0&&<section className="panel planning-live__panel v46-match-suggestions" aria-labelledby="v46-match-title"><h3 id="v46-match-title">Attività da verificare</h3><p>Il Coach ha trovato più sedute compatibili. Nessuna è stata collegata automaticamente.</p>{state.matchSuggestions.map(item=><article key={item.id}><div><strong>{item.activity_date} · {item.activity_type} · {Math.round(Number(item.activity_distance_m))} m</strong><span>Possibile seduta: {item.session_date} · {item.session_title} · {Math.round(Number(item.target_distance_m))} m</span><small>Attività {item.activity_id} · durata osservata {Math.round(Number(item.activity_duration_s)/60)} min. Conferma solo se conosci la corrispondenza.</small></div><div><button type="button" className="primary" disabled={busy||archiveLoading} onClick={()=>{if(window.confirm('Confermi il collegamento esplicito tra questa attività e la seduta?'))void transact(api=>api.resolveMatchSuggestion(item.id,'accepted',state.revision),'Associazione confermata e ricaricata dal server.');}}>Conferma</button><button type="button" className="outline" disabled={busy||archiveLoading} onClick={()=>{if(window.confirm('Rifiutare questa candidata? L’attività resterà nell’archivio.'))void transact(api=>api.resolveMatchSuggestion(item.id,'rejected',state.revision),'Candidata rifiutata.');}}>Rifiuta</button></div></article>)}</section>}
       <section className="panel planning-live__panel planning-live__coach" aria-labelledby="coach-daily-assessment-title">
         <div className="panel-head"><div><h3 id="coach-daily-assessment-title"><Sparkles size={18}/> Valutazione e proposta del giorno</h3>
           <p>Ricalcolata sulle evidenze correnti. Una modifica richiede approvazione esplicita e validazione server.</p></div></div>

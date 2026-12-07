@@ -3,6 +3,7 @@ import {test, expect} from '@playwright/test';
 test('long-run review shows verified comparison, explicit coverage and missing-safe recovery on desktop and mobile', async ({page, isMobile}) => {
   await page.setViewportSize({width: isMobile ? 390 : 1280, height: 900});
   await page.goto('/tests/coach-long-run-preview.html');
+  await page.getByText('Analisi, carico, Recovery e calendario · evidenze e limiti').click();
   const summary = page.getByRole('heading', {name: 'Riepilogo coach · settimana ISO'}).locator('..');
   await expect(summary).toContainText('1 con attività presenti ma non associate');
   await expect(summary).toContainText('1 attività senza link');

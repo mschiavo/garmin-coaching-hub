@@ -1,7 +1,7 @@
 import { assessTraining, type CoachingInput, type CoverageEvidence, type TrainingAssessment } from './coaching.ts';
 import { reliability, type Reliability } from './coverage.ts';
 import type { Archive } from '../dataApi.ts';
-import type { ActivityLink, Cycle, Session } from '../planning/client.ts';
+import type { ActivityLink, Cycle, CycleGoal, Session } from '../planning/client.ts';
 
 export type PlanningAssessmentResult =
   | { status: 'ready'; input: CoachingInput; assessment: TrainingAssessment; limitations: string[] }
@@ -29,11 +29,12 @@ const kindMap: Record<string, 'easy' | 'quality' | 'long' | 'cross_training' | '
   easy: 'easy', quality: 'quality', long: 'long', cross_training: 'cross_training', rest: 'rest',
 };
 
-export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links: ActivityLink[], archive: Archive | null, referenceDate: string): PlanningAssessmentResult {
+export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links: ActivityLink[], archive: Archive | null, referenceDate: string, goals: CycleGoal[] = []): PlanningAssessmentResult {
   const limitations = [
     'Nessun obiettivo gara o target di allenamento è assunto se non è persistito e fornito da un contratto API.',
     'La copertura è considerata verificata solo con metadati API V2 reliability e conteggi riconciliati per la giornata.',
     'Durata, intensità e tipologia non presenti nei campi Planning restano non specificate.',
+    'Le gare o gli eventi sono mostrati nel calendario ma non sono conteggiati come normali sedute di allenamento nell’adattamento.',
     'Una proposta può essere applicata solo attraverso la validazione atomica e la revisione globale della RPC.',
   ];
   if (!archive?.metadata || archive.metadata.api_version !== 2 || archive.metadata.schema_version !== 34 || archive.metadata.reliability_version !== 1) {
@@ -56,8 +57,12 @@ export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links
   }
   const workouts = [];
   for (const session of sessions) {
+    if (session.session_type.toLowerCase() === 'race') continue;
     const kind = kindMap[session.session_type.toLowerCase()];
     if (!kind) return { status: 'abstain', reason: `La tipologia “${session.session_type}” non ha una mappatura coach verificata; nessun valore viene dedotto.`, limitations };
+    // Explicit rest/availability rows describe the calendar; they are never
+    // missed workouts and must not enter load or adaptation calculations.
+    if (kind === 'rest') continue;
     workouts.push({
       id: session.id, date: session.session_date, title: session.title, kind,
       durationMinutes: session.target_duration_s == null ? null : Number(session.target_duration_s) / 60,
@@ -85,8 +90,15 @@ export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links
       reason: verified ? undefined : evidence.reason,
     };
   });
+  const activeGoals=goals.filter(goal=>goal.cycle_id===cycle.id&&goal.status==='active');
+  const goalRow=activeGoals.find(goal=>goal.metric==='race_time')??activeGoals.find(goal=>goal.metric==='distance')??activeGoals.find(goal=>goal.metric==='sessions');
   const input: CoachingInput = {
-    goal: null,
+    goal: goalRow ? {
+      id:goalRow.id,
+      kind:goalRow.metric==='race_time'?'race':goalRow.metric==='distance'?'distance':'consistency',
+      target:Number(goalRow.target),unit:goalRow.unit,targetDate:goalRow.end_date,
+      provenance:`Obiettivo atleta · RPC Planning V4.6 · ${goalRow.scope}${goalRow.event_name?` · ${goalRow.event_name}`:''}`,
+    } : null,
     cycle: { id: cycle.id, start: cycle.start_date, end: cycle.end_date, provenance: 'Planning persistente RPC V1' },
     workouts, activities, daily: archive.daily, coverage, referenceDate,
     activityArchiveAnomalies: archive.metadata.anomalies.activities > 0,

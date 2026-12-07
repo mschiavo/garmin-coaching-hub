@@ -18,6 +18,9 @@ export type SessionPage = { revision: string; count: number; has_more: boolean; 
 export type ActivityLink = { id: string; session_id: string; activity_id: string; link_source: string; verification_state: string; linked_at: string; revision: string };
 export type DecisionRow = { id: string; proposal_id: string; cycle_id: string; session_id: string | null; decision: 'approved' | 'rejected'; algorithm_version: string; reference_date: string; valid_until: string; archive_revision: string; expected_api_revision: string; expected_cycle_revision: string; expected_session_revision: string | null; session_type_before: string | null; session_type_after: string | null; session_title_before: string | null; session_title_after: string | null; created_at: string };
 export type Page<T> = { revision: string; count: number; has_more: boolean; next_cursor: string | null; rows: T[] };
+export type GeneratedPlanProposal = { id: string; proposal_key: string; config: Record<string, unknown>; evidence: Record<string, unknown>; plan: Record<string, unknown>; status: 'pending'|'approved'|'rejected'; cycle_id: string|null; revision: string; created_at: string };
+export type MatchSuggestion = { id:string; activity_id:string; session_id:string; session_date:string; session_title:string; target_distance_m:string; activity_date:string; activity_type:string; activity_distance_m:string; activity_duration_s:string; score_evidence:Record<string,unknown>; status:'pending' };
+export type CycleGoal = { id:string; cycle_id:string|null; scope:'week'|'month'|'block'|'race'; metric:'distance'|'duration'|'sessions'|'race_time'; target:string; unit:'m'|'s'|'sessions'; direction:'at_least'|'lower_is_better'; start_date:string; end_date:string; timezone:string; event_name:string|null; status:'draft'|'active'|'completed'|'cancelled'|'archived'; revision:string };
 
 const record = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new PlanningError('invalid', 'Risposta Planning non valida.');
@@ -139,10 +142,55 @@ export function createPlanningClient(rpc: PlanningRpc, parentSignal: AbortSignal
       return { revision: r.revision, linkId };
     },
     listDecisions: async (expectedRevision?: string) => allPages('planning_list_coach_decisions_v1', { p_expected_revision: expectedRevision ?? null }, value => parsePage(value, parseDecision), 'p_after_id'),
+    listCycleGoals: async (cycleId:string|null,expectedRevision:string):Promise<{revision:string;rows:CycleGoal[]}>=>{
+      const r=record(await call('planning_list_cycle_goals_v1',{p_cycle_id:cycleId,p_expected_api_revision:expectedRevision}));
+      if(!revision(r.revision)||!Array.isArray(r.rows))throw new PlanningError('invalid','Obiettivi Planning non validi.');
+      const rows=r.rows.map(value=>{const row=record(value);if(!uuid(row.id)||!(row.cycle_id===null||uuid(row.cycle_id))||!['week','month','block','race'].includes(String(row.scope))||!['distance','duration','sessions','race_time'].includes(String(row.metric))||!decimalTarget(row.target)||!['m','s','sessions'].includes(String(row.unit))||!['at_least','lower_is_better'].includes(String(row.direction))||!date(row.start_date)||!date(row.end_date)||row.start_date>row.end_date||!text(row.timezone)||!nullableText(row.event_name)||!['draft','active','completed','cancelled','archived'].includes(String(row.status))||!positiveRevision(row.revision))throw new PlanningError('invalid','Obiettivo Planning non valido.');return row as CycleGoal;});
+      if(rows.some(row=>row.cycle_id!==cycleId))throw new PlanningError('invalid','Obiettivo fuori dal ciclo selezionato.');
+      return {revision:r.revision,rows};
+    },
     recordDecision: async (args: Record<string, unknown>) => {
       const r = record(await call('planning_record_coach_decision_v1', args));
       if (!uuid(r.decision_id) || !text(r.proposal_id) || !['approved', 'rejected'].includes(String(r.decision)) || typeof r.applied !== 'boolean' || typeof r.idempotent !== 'boolean' || !revision(r.revision)) throw new PlanningError('invalid', 'Risposta Planning non valida.');
       return { id: r.decision_id, proposalId: r.proposal_id, decision: r.decision as 'approved' | 'rejected', applied: r.applied, idempotent: r.idempotent, revision: r.revision };
+    },
+    listGeneratedPlans: async (limit = 20): Promise<GeneratedPlanProposal[]> => {
+      const r = record(await call('planning_list_generated_plans_v1', {p_limit: limit}));
+      if (!Array.isArray(r.rows)) throw new PlanningError('invalid', 'Elenco proposte non valido.');
+      return r.rows.map(value => {
+        const row = record(value);
+        if (!uuid(row.id) || !text(row.proposal_key) || !['pending','approved','rejected'].includes(String(row.status)) ||
+          !(row.cycle_id === null || uuid(row.cycle_id)) || !positiveRevision(row.revision) || !text(row.created_at) ||
+          !row.config || typeof row.config !== 'object' || Array.isArray(row.config) || !row.evidence || typeof row.evidence !== 'object' || Array.isArray(row.evidence) ||
+          !row.plan || typeof row.plan !== 'object' || Array.isArray(row.plan)) throw new PlanningError('invalid', 'Proposta salvata non valida.');
+        return row as GeneratedPlanProposal;
+      });
+    },
+    saveGeneratedPlan: async (args: Record<string, unknown>) => {
+      const r = record(await call('planning_save_generated_plan_v1', args));
+      if (!uuid(r.proposal_id) || !['pending','approved','rejected'].includes(String(r.status)) || !positiveRevision(r.revision) || typeof r.idempotent !== 'boolean') throw new PlanningError('invalid', 'Risposta proposta non valida.');
+      return {id:r.proposal_id, status:r.status as GeneratedPlanProposal['status'], revision:r.revision, idempotent:r.idempotent, cycleId:uuid(r.cycle_id)?r.cycle_id:null};
+    },
+    approveGeneratedPlan: async (id: string, expectedRevision: string) => {
+      const r = record(await call('planning_approve_generated_plan_v1', {p_proposal_id:id,p_expected_revision:expectedRevision}));
+      if (!uuid(r.proposal_id) || r.status !== 'approved' || !uuid(r.cycle_id) || !positiveRevision(r.revision) || typeof r.idempotent !== 'boolean') throw new PlanningError('invalid', 'Risposta approvazione non valida.');
+      return {id:r.proposal_id as string, cycleId:r.cycle_id as string, revision:r.revision as string, idempotent:r.idempotent};
+    },
+    rejectGeneratedPlan: async (id:string,expectedRevision:string) => {
+      const r=record(await call('planning_reject_generated_plan_v1',{p_proposal_id:id,p_expected_revision:expectedRevision}));
+      if(!uuid(r.proposal_id)||r.status!=='rejected'||!positiveRevision(r.revision)||typeof r.idempotent!=='boolean')throw new PlanningError('invalid','Risposta rifiuto proposta non valida.');
+      return {id:r.proposal_id as string,revision:r.revision as string,idempotent:r.idempotent};
+    },
+    listMatchSuggestions: async (expectedRevision?:string):Promise<{revision:string;rows:MatchSuggestion[]}> => {
+      const r=record(await call('planning_list_activity_match_suggestions_v1',{p_limit:100,p_expected_revision:expectedRevision??null}));
+      if(!revision(r.revision)||!Array.isArray(r.rows))throw new PlanningError('invalid','Elenco associazioni candidate non valido.');
+      const rows=r.rows.map(value=>{const row=record(value);if(!uuid(row.id)||!decimalId(row.activity_id)||!uuid(row.session_id)||!date(row.session_date)||!text(row.session_title)||!decimalTarget(row.target_distance_m)||!date(row.activity_date)||!text(row.activity_type)||!decimalTarget(row.activity_distance_m)||!decimalTarget(row.activity_duration_s)||!['pending'].includes(String(row.status))||!row.score_evidence||typeof row.score_evidence!=='object'||Array.isArray(row.score_evidence))throw new PlanningError('invalid','Associazione candidata non valida.');return row as MatchSuggestion;});
+      return {revision:r.revision,rows};
+    },
+    resolveMatchSuggestion: async(id:string,decision:'accepted'|'rejected',expectedRevision:string)=>{
+      const r=record(await call('planning_resolve_activity_match_v1',{p_suggestion_id:id,p_decision:decision,p_expected_revision:expectedRevision}));
+      if(r.status!==decision||typeof r.idempotent!=='boolean'||!revision(r.revision))throw new PlanningError('invalid','Risposta di riconciliazione non valida.');
+      return {status:decision,idempotent:r.idempotent,revision:r.revision};
     },
   };
 }

@@ -929,6 +929,38 @@
 .coach-center__weekly-summary > p, .coach-center__volume > p { overflow-wrap: anywhere; }
 .coach-center__recovery-coverage ul { display: grid; gap: .45rem; padding-inline-start: 1.25rem; }
 .coach-center__volume .plot { min-width: 0; margin-top: .75rem; }
+.v46-builder__form { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.v46-builder__form > label { display:grid; gap:5px; color:var(--text-secondary); font-size:12px; }
+.v46-builder__form input:not([type=checkbox]), .v46-builder__form select, .v46-builder__form textarea { min-width:0; min-height:40px; border:1px solid var(--border-subtle); border-radius:9px; padding:8px 10px; color:var(--text-primary); background:var(--surface-elevated); }
+.v46-builder__form fieldset { display:flex; flex-wrap:wrap; gap:8px 12px; min-width:0; border:1px solid var(--border-subtle); border-radius:10px; padding:10px; }
+.v46-builder__form fieldset legend { color:var(--text-secondary); font-size:12px; }
+.v46-builder__form fieldset label { display:flex; align-items:center; gap:5px; font-size:12px; }
+.v46-builder__wide { grid-column:1/-1; }
+.v46-builder__races { display:grid; gap:8px; }
+.v46-builder__races > div { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; }
+.v46-builder__races p { margin:0; color:var(--text-secondary); font-size:13px; }
+.v46-builder__preview { display:grid; gap:8px; margin-top:16px; border-top:1px solid var(--border-subtle); padding-top:14px; }
+.v46-builder__preview h4 { margin:0; }
+.v46-builder__preview details { border:1px solid var(--border-subtle); border-radius:9px; padding:10px; }
+.v46-builder__preview summary { cursor:pointer; font-weight:650; }
+.v46-builder__preview li { margin:.5rem 0; line-height:1.5; }
+.v46-builder__preview li span { color:var(--text-secondary); }
+.v46-builder__warning { border-left:3px solid var(--state-warning); padding-left:10px; color:var(--text-secondary); }
+.v46-builder__saved { display:flex; align-items:center; flex-wrap:wrap; gap:10px; border:1px solid var(--border-subtle); border-radius:10px; padding:12px; }
+.v46-builder__saved p { flex:1 1 100%; margin:0; color:var(--text-secondary); }
+.v46-builder__error { color:var(--state-warning); }
+.v46-builder__history { margin-top:12px; color:var(--text-secondary); font-size:13px; }
+.v46-builder__history summary, .coach-center__insights > summary { cursor:pointer; font-weight:650; }
+.coach-center__insights { margin-top:12px; }
+.coach-center__insights > summary { padding:14px 16px; border:1px solid var(--border-subtle); border-radius:10px; background:var(--surface-elevated); color:var(--text-primary); }
+.coach-center__insights[open] > summary { margin-bottom:12px; }
+.coach-center__insights > section { margin-top:12px; }
+.v46-builder[aria-busy="true"] { opacity:.78; }
+.v46-match-suggestions > p { color:var(--text-secondary); }
+.v46-match-suggestions > article { display:flex; align-items:center; justify-content:space-between; gap:12px; border-top:1px solid var(--border-subtle); padding:12px 0; }
+.v46-match-suggestions > article > div:first-child { display:grid; gap:4px; min-width:0; }
+.v46-match-suggestions > article span, .v46-match-suggestions > article small { color:var(--text-secondary); overflow-wrap:anywhere; }
+.v46-match-suggestions > article > div:last-child { display:flex; flex-wrap:wrap; gap:8px; }
 .coach-center__volume-mobile { display: none; }
 @media (max-width: 700px) {
   .coach-center__volume-mobile { display: grid; gap: .55rem; margin-top: .65rem; }
@@ -940,3 +972,4 @@
   .coach-center__volume-mobile dt { color: var(--text-secondary); font-weight: 650; }
   .coach-center__volume-desktop { display: none; }
 }
+@media (max-width: 640px) { .v46-builder__form { grid-template-columns:1fr; } .v46-builder__wide { grid-column:auto; } .v46-builder__races > div { grid-template-columns:1fr; } .v46-builder__saved { align-items:stretch; } .v46-builder__saved button { width:100%; } .v46-match-suggestions > article { align-items:stretch; flex-direction:column; } .v46-match-suggestions > article > div:last-child button { flex:1; } }

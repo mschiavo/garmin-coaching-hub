@@ -30,6 +30,8 @@ const rpc: PlanningRpc = async (name, args) => {
   if (name === 'planning_list_cycles_v1') return {data: page([cycle]), error: null};
   if (name === 'planning_list_sessions_v1') return {data: page(currentSessions), error: null};
   if (name === 'planning_list_activity_links_v1') return {data: page([]), error: null};
+  if (name === 'planning_list_activity_match_suggestions_v1') return {data: {revision: apiRevision, rows: []}, error: null};
+  if (name === 'planning_list_cycle_goals_v1') return {data: {revision: apiRevision, rows: []}, error: null};
   if (name === 'planning_list_coach_decisions_v1') return {data: page(decisions), error: null};
   if (name === 'planning_record_coach_decision_v1') {
     apiRevision = '2';
