@@ -65,6 +65,30 @@ ALTER TABLE planning_private.goal_milestones ADD CONSTRAINT goal_milestones_owne
 ALTER TABLE planning_private.session_activity_links ADD CONSTRAINT session_links_owner_fk FOREIGN KEY(owner_id) REFERENCES auth.users(id) ON DELETE RESTRICT;
 ALTER TABLE planning_private.plan_change_events ADD CONSTRAINT plan_events_owner_fk FOREIGN KEY(owner_id) REFERENCES auth.users(id) ON DELETE RESTRICT;
 
+ALTER TABLE planning_private.planned_sessions
+  ADD COLUMN workout_spec jsonb,
+  ADD CONSTRAINT planned_sessions_workout_spec_check CHECK (
+    workout_spec IS NULL OR (
+      pg_catalog.jsonb_typeof(workout_spec)='object' AND workout_spec->>'version'='gch-workout-spec/1' AND
+      CASE WHEN pg_catalog.jsonb_typeof(workout_spec->'blocks')='array'
+        THEN pg_catalog.jsonb_array_length(workout_spec->'blocks') BETWEEN 1 AND 40 ELSE false END AND
+      pg_catalog.pg_column_size(workout_spec)<=16384
+    )
+  );
+
+CREATE FUNCTION planning_private.clear_quality_spec_on_easy_change() RETURNS trigger
+LANGUAGE plpgsql SET search_path = '' AS $$
+BEGIN
+  IF OLD.session_type='quality' AND NEW.session_type='easy' THEN
+    NEW.workout_spec:=NULL;
+    NEW.description:='Seduta convertita in corsa facile su decisione esplicita dell’atleta. I blocchi di qualità sono stati rimossi; distanza e durata pianificate restano visibili per revisione.';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER clear_quality_spec_on_easy_change
+  BEFORE UPDATE OF session_type ON planning_private.planned_sessions
+  FOR EACH ROW EXECUTE FUNCTION planning_private.clear_quality_spec_on_easy_change();
+
 CREATE OR REPLACE FUNCTION planning_private.cycle_json(p_id uuid) RETURNS jsonb
 LANGUAGE sql SECURITY DEFINER SET search_path = '' AS $$
   SELECT pg_catalog.jsonb_build_object('id',c.id::text,'name',c.name,'start_date',c.start_date::text,
@@ -76,7 +100,7 @@ LANGUAGE sql SECURITY DEFINER SET search_path = '' AS $$
   SELECT pg_catalog.jsonb_build_object('id',s.id::text,'cycle_id',s.cycle_id::text,
     'week_start',w.week_start::text,'session_date',s.session_date::text,'sport',s.sport,
     'session_type',s.session_type,'title',s.title,'description',s.description,'notes',s.notes,
-    'target_distance_m',s.target_distance_m::text,'target_duration_s',s.target_duration_s::text,
+    'target_distance_m',s.target_distance_m::text,'target_duration_s',s.target_duration_s::text,'workout_spec',s.workout_spec,
     'status',s.status,'completion_kind',s.completion_kind,'revision',s.revision::text)
   FROM planning_private.planned_sessions s LEFT JOIN planning_private.plan_weeks w ON w.id=s.week_id
   WHERE s.id=p_id AND s.owner_id=auth.uid()
@@ -235,7 +259,7 @@ BEGIN
     OR p_config IS NULL OR pg_catalog.jsonb_typeof(p_config)<>'object'
     OR p_evidence IS NULL OR pg_catalog.jsonb_typeof(p_evidence)<>'object'
     OR p_plan IS NULL OR pg_catalog.jsonb_typeof(p_plan)<>'object'
-    OR p_plan->>'status'<>'ready' OR p_plan->>'algorithmVersion'<>'gch-plan/0.2.0'
+    OR p_plan->>'status'<>'ready' OR p_plan->>'algorithmVersion'<>'gch-plan/0.3.0'
     OR p_plan->>'proposalKey' IS DISTINCT FROM p_proposal_key
     OR pg_catalog.jsonb_typeof(p_plan->'weeks')<>'array'
     OR pg_catalog.jsonb_array_length(p_plan->'weeks') NOT BETWEEN 1 AND 53 THEN
@@ -260,7 +284,7 @@ END $$;
 CREATE FUNCTION public.planning_approve_generated_plan_v1(p_proposal_id uuid,p_expected_revision bigint) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
 DECLARE subject uuid; proposal planning_private.generated_plan_proposals%ROWTYPE; new_cycle_id uuid; cycle_revision bigint;
-  api_revision bigint; week jsonb; workout jsonb; week_id uuid; week_start date; ordinal integer; cycle_name text; session_id uuid;
+  api_revision bigint; week jsonb; workout jsonb; block jsonb; week_id uuid; week_start date; ordinal integer; cycle_name text; session_id uuid;
   prior_cycle record; prior_goal record;
 BEGIN
   subject:=planning_private.require_allowed_user();
@@ -317,12 +341,33 @@ BEGIN
     FOR workout IN SELECT value FROM pg_catalog.jsonb_array_elements(week->'workouts') LOOP
       IF (workout->>'date')::date NOT BETWEEN (proposal.plan->>'startDate')::date AND (proposal.plan->>'endDate')::date
          OR workout->>'type' NOT IN ('easy','long','quality','race','rest') THEN RAISE EXCEPTION 'Invalid session in generated plan' USING ERRCODE='22023'; END IF;
-      INSERT INTO planning_private.planned_sessions(cycle_id,week_id,owner_id,session_date,sport,session_type,title,description,notes,ordinal,target_distance_m,target_duration_s)
+      IF workout ? 'structuredBlocks' AND workout->'structuredBlocks'<>'null'::jsonb THEN
+        IF workout->>'type'<>'quality' OR pg_catalog.jsonb_typeof(workout->'structuredBlocks')<>'array'
+          OR pg_catalog.jsonb_array_length(workout->'structuredBlocks') NOT BETWEEN 1 AND 40 THEN
+          RAISE EXCEPTION 'Invalid structured workout' USING ERRCODE='22023';
+        END IF;
+        FOR block IN SELECT value FROM pg_catalog.jsonb_array_elements(workout->'structuredBlocks') LOOP
+          IF pg_catalog.jsonb_typeof(block)<>'object' OR block->>'type' NOT IN ('warmup','active','recovery','cooldown') OR
+             NOT (block ? 'distanceM') OR NOT (block ? 'durationS') OR
+             (block ? 'distanceM' AND pg_catalog.jsonb_typeof(block->'distanceM') NOT IN ('number','null')) OR
+             (block ? 'durationS' AND pg_catalog.jsonb_typeof(block->'durationS') NOT IN ('number','null')) OR
+             (pg_catalog.jsonb_typeof(block->'distanceM')='number' AND (block->>'distanceM')::numeric NOT BETWEEN 1 AND 100000) OR
+             (pg_catalog.jsonb_typeof(block->'durationS')='number' AND (block->>'durationS')::numeric NOT BETWEEN 1 AND 86400) OR
+             (pg_catalog.jsonb_typeof(block->'distanceM')='null' AND pg_catalog.jsonb_typeof(block->'durationS')='null') THEN
+            RAISE EXCEPTION 'Invalid structured workout block' USING ERRCODE='22023';
+          END IF;
+        END LOOP;
+      END IF;
+      INSERT INTO planning_private.planned_sessions(cycle_id,week_id,owner_id,session_date,sport,session_type,title,description,notes,ordinal,target_distance_m,target_duration_s,workout_spec)
       VALUES(new_cycle_id,week_id,subject,(workout->>'date')::date,CASE WHEN workout->>'type'='rest' THEN 'rest' ELSE 'running' END,
         workout->>'type',coalesce(nullif(workout->>'title',''),'Seduta'),
         pg_catalog.left(coalesce(workout->>'purpose','')||E'\n'||coalesce(workout->>'intensity','')||E'\n'||coalesce(workout->>'main',''),2000),
         pg_catalog.left(coalesce(workout->>'notes',''),2000),ordinal,
-        nullif(workout->>'distanceM','')::numeric,nullif(workout->>'durationMinutes','')::numeric*60) RETURNING id INTO session_id;
+        nullif(workout->>'distanceM','')::numeric,nullif(workout->>'durationMinutes','')::numeric*60,
+        CASE WHEN pg_catalog.jsonb_typeof(workout->'structuredBlocks')='array' THEN
+          pg_catalog.jsonb_build_object('version','gch-workout-spec/1',
+            'provenance',pg_catalog.left(coalesce(workout->>'notes','Garmin workout structure'),300),
+            'blocks',workout->'structuredBlocks') ELSE NULL END) RETURNING id INTO session_id;
       ordinal:=ordinal+1;
       INSERT INTO planning_private.plan_change_events(entity_kind,entity_id,revision,event_kind,actor_id,owner_id)
       VALUES('session',session_id,1,'created',subject,subject);

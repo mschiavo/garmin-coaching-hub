@@ -98,14 +98,19 @@ class PlanningE2ESafety(unittest.TestCase):
         for safe_check in (
             'API_URL_EXPECTED = "http://127.0.0.1:54331"', "DB_PORT_EXPECTED = 54332",
             'dsn.hostname != "127.0.0.1"', 'dsn.path != "/postgres"',
+            '"supabase/migrations/0039_v46_autonomous_coach.sql"',
+            '"supabase/migrations/0040_v46_garmin_matching.sql"',
+            '"supabase/migrations/0041_v46_coach_evidence.sql"',
+            'def _local_port(name: str, default: int) -> int:',
+            'not 1024 <= port <= 65535',
             'SELECT system_identifier::text FROM pg_catalog.pg_control_system()',
             "fixture_sql(reference, False, database=\"postgres\", system_id=expected_id",
             '"supabase/migrations/0036_v41_planning.sql"',
             '"supabase/migrations/0037_v41_planning_rpc.sql"',
             '"supabase/migrations/0038_v42_coach_persistence.sql"',
-            '"/auth/v1/logout"', '"planning_update_cycle_v1"', '"planning_get_cycle_v1"',
+            'auth_path("/logout")', '"planning_update_cycle_v1"', '"planning_get_cycle_v1"',
             "ThreadPoolExecutor(max_workers=2)",
-            "Doppio click concorrente sulla decisione non idempotente",
+            "Decision RPC non ha superato la concorrenza",
             "decision_replay_result(", "print(replay_diagnostic)",
         ):
             self.assertIn(safe_check, self.harness)

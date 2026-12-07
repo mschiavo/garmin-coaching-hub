@@ -88,7 +88,8 @@ BEGIN
   ) THEN RETURN NEW; END IF;
 
   WITH candidates AS (
-    SELECT s.id,s.owner_id,s.session_date,s.target_distance_m,s.target_duration_s,
+    SELECT s.id,s.owner_id,s.session_date,s.session_type,c.timezone AS cycle_timezone,
+      NEW.raw_data #>> '{detail,timeZoneUnitDTO,timeZone}' AS activity_timezone,s.target_distance_m,s.target_duration_s,
       pg_catalog.abs(s.target_distance_m-activity_distance) AS distance_delta,
       CASE WHEN s.target_duration_s IS NULL THEN NULL ELSE pg_catalog.abs(s.target_duration_s-activity_duration) END AS duration_delta
     FROM planning_private.planned_sessions s
@@ -102,7 +103,8 @@ BEGIN
   SELECT pg_catalog.count(*)::integer INTO candidate_count FROM candidates;
 
   IF candidate_count=1 THEN
-    SELECT s.id,s.owner_id,s.target_distance_m,s.target_duration_s,
+    SELECT s.id,s.owner_id,s.session_type,c.timezone AS cycle_timezone,
+      NEW.raw_data #>> '{detail,timeZoneUnitDTO,timeZone}' AS activity_timezone,s.target_distance_m,s.target_duration_s,
       pg_catalog.abs(s.target_distance_m-activity_distance) AS distance_delta,
       CASE WHEN s.target_duration_s IS NULL THEN NULL ELSE pg_catalog.abs(s.target_duration_s-activity_duration) END AS duration_delta
     INTO candidate
@@ -112,7 +114,13 @@ BEGIN
       AND pg_catalog.abs(s.target_distance_m-activity_distance)<=greatest(250,s.target_distance_m*0.15)
       AND (s.target_duration_s IS NULL OR pg_catalog.abs(s.target_duration_s-activity_duration)<=greatest(300,s.target_duration_s*0.20));
     IF candidate.distance_delta<=greatest(75,candidate.target_distance_m*0.03)
-       AND (candidate.target_duration_s IS NULL OR candidate.duration_delta<=greatest(120,candidate.target_duration_s*0.10)) THEN
+       AND candidate.target_duration_s IS NOT NULL
+       AND candidate.duration_delta<=greatest(120,candidate.target_duration_s*0.10)
+       AND candidate.cycle_timezone=candidate.activity_timezone
+       AND EXISTS(SELECT 1 FROM pg_catalog.pg_timezone_names z WHERE z.name=candidate.activity_timezone)
+       AND NEW.raw_data #>> '{summary,startTimeLocal}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'
+       AND pg_catalog.left(NEW.raw_data #>> '{summary,startTimeLocal}',10)=NEW.activity_date::text
+       AND candidate.session_type IN ('easy','long') THEN
       previous_owner:=pg_catalog.current_setting('gch.auto_match_owner',true);
       PERFORM pg_catalog.set_config('gch.auto_match_owner',candidate.owner_id::text,true);
       INSERT INTO planning_private.session_activity_links(session_id,activity_id,link_source,verification_state,owner_id)
@@ -129,7 +137,8 @@ BEGIN
   IF candidate_count>0 THEN
     previous_owner:=pg_catalog.current_setting('gch.auto_match_owner',true);
     FOR candidate IN
-      SELECT s.id AS session_id,s.owner_id,s.target_distance_m,s.target_duration_s,
+      SELECT s.id AS session_id,s.owner_id,s.session_type,c.timezone AS cycle_timezone,
+        NEW.raw_data #>> '{detail,timeZoneUnitDTO,timeZone}' AS activity_timezone,s.target_distance_m,s.target_duration_s,
         pg_catalog.abs(s.target_distance_m-activity_distance) AS distance_delta,
         CASE WHEN s.target_duration_s IS NULL THEN NULL ELSE pg_catalog.abs(s.target_duration_s-activity_duration) END AS duration_delta
       FROM planning_private.planned_sessions s JOIN planning_private.plan_cycles c ON c.id=s.cycle_id AND c.owner_id=s.owner_id
@@ -141,8 +150,10 @@ BEGIN
       PERFORM pg_catalog.set_config('gch.auto_match_owner',candidate.owner_id::text,true);
       INSERT INTO planning_private.activity_match_suggestions(owner_id,activity_id,session_id,score_evidence)
       VALUES(candidate.owner_id,NEW.activity_id,candidate.session_id,
-        pg_catalog.jsonb_build_object('method','date+running_type+distance+duration','distance_delta_m',candidate.distance_delta,
-          'duration_delta_s',candidate.duration_delta,'candidate_count',candidate_count,'automatic_match',false))
+        pg_catalog.jsonb_build_object('method','local_date+running_type+distance+duration','distance_delta_m',candidate.distance_delta,
+          'duration_delta_s',candidate.duration_delta,'candidate_count',candidate_count,'timezone_match',candidate.cycle_timezone=candidate.activity_timezone,
+          'automatic_match',false,'review_reason',CASE WHEN candidate.cycle_timezone IS DISTINCT FROM candidate.activity_timezone THEN 'timezone_unverified'
+            WHEN candidate.target_duration_s IS NULL THEN 'planned_duration_missing' WHEN candidate.session_type='quality' THEN 'workout_structure_not_sequence_verified' ELSE 'multiple_or_low_confidence_candidates' END))
       ON CONFLICT(activity_id,session_id) DO UPDATE SET score_evidence=EXCLUDED.score_evidence
         WHERE planning_private.activity_match_suggestions.status='pending';
       GET DIAGNOSTICS affected=ROW_COUNT; inserted_count:=inserted_count+affected;

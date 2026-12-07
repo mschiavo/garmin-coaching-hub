@@ -11,7 +11,7 @@ export type AthleteGoal = { id: string; kind: 'distance' | 'race' | 'consistency
 export type PlanCycle = { id: string; start: string; end: string; goalId?: string | null; provenance: string };
 export type PlannedWorkout = {
   id: string; date: string; title: string; kind: 'easy' | 'quality' | 'long' | 'cross_training' | 'rest';
-  durationMinutes: number | null; intensity: 'easy' | 'moderate' | 'hard' | 'unspecified'; status: 'planned' | 'completed' | 'skipped' | 'cancelled';
+  durationMinutes: number | null; distanceM?: number | null; intensity: 'easy' | 'moderate' | 'hard' | 'unspecified'; status: 'planned' | 'completed' | 'skipped' | 'cancelled';
 };
 export type ObservedActivity = ActivityRow & { plannedWorkoutId?: string | null; provenance?: string };
 export type RecoverySignal = { metric: string; value: number | null; baseline: number | null; baselineSampleCount: number; status: EvidenceStatus; source: string; observedOn: string | null };
@@ -31,6 +31,7 @@ export type TrainingAssessment = {
   runningLoad: ReturnType<typeof advancedLoad>;
   performance: { status: EvidenceStatus; changePercent: number | null; recentSamples: number; priorSamples: number };
   recovery: RecoverySignal[];
+  executionReviews?: { workoutId:string; date:string; title:string; plannedKind:string; garminLabel:string|null; distanceDifferenceM:number|null; durationDifferenceS:number|null; interpretation:string }[];
   proposals: CoachProposal[];
   limitations: string[];
 };
@@ -133,6 +134,16 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
     list.push(activity); activityByWorkout.set(activity.plannedWorkoutId, list);
   }
   const matched = past.filter(w => activityByWorkout.has(w.id) && activityByWorkout.get(w.id)!.length === 1);
+  const executionReviews=matched.map(workout=>{
+    const activity=activityByWorkout.get(workout.id)![0];
+    const highGarminLabel=activity.training_effect_label&&['TEMPO','LACTATE_THRESHOLD','VO2MAX','SPEED'].includes(activity.training_effect_label.toUpperCase());
+    const distanceDifferenceM=workout.distanceM!=null&&activity.distance_m!=null?Math.round(activity.distance_m-workout.distanceM):null;
+    const durationDifferenceS=workout.durationMinutes!=null&&activity.duration_s!=null?Math.round(activity.duration_s-workout.durationMinutes*60):null;
+    const interpretation=highGarminLabel&&(workout.kind==='easy'||workout.kind==='long')
+      ? `Garmin ha classificato l’attività come ${activity.training_effect_label}; è un’etichetta del dispositivo, non una misura certa dell’intensità percepita.`
+      : distanceDifferenceM!==null||durationDifferenceS!==null?'Confronto descrittivo basato sui campi disponibili; non valuta da solo la qualità dell’allenamento.':'Dati insufficienti per confrontare la seduta.';
+    return {workoutId:workout.id,date:workout.date,title:workout.title,plannedKind:workout.kind,garminLabel:activity.training_effect_label??null,distanceDifferenceM,durationDifferenceS,interpretation};
+  });
   const missed = past.filter(w => w.status === 'planned' && !activityByWorkout.has(w.id) && coverageMap.get(w.date)?.status === 'available');
   const uncertain = past.length - matched.length - missed.length;
   const sessionStatus: EvidenceStatus = invalid ? 'invalid' : past.length === 0 ? 'unknown' : uncertain ? 'partial' : 'available';
@@ -176,6 +187,13 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
   } else if (input.goal?.kind === 'race' && input.goal.targetDate && input.goal.targetDate >= date && input.goal.targetDate <= futureEnd) {
     proposals.push(proposal({ id: `${COACHING_RULESET_VERSION}:abstain:event:${input.goal.id}:${input.goal.targetDate}`, decision: 'abstain', severity: 'caution', title: 'Gara nell’orizzonte di valutazione',
       explanation: 'La gara indicata è entro i prossimi sette giorni. Questo MVP non dispone di regole specifiche di tapering o post-gara: non modifica sedute vicino all’evento e richiede revisione umana.', reason_codes: ['GOAL_EVENT_WITHIN_HORIZON', 'EVENT_CONTEXT_UNMODELED'], evidence: [planEvidence, loadEvidence, recoveryEvidence, goalEvidence], change: null, alternatives: ['Confermare il piano gara e il recupero con atleta/coach.'], validUntil: validity }));
+  } else if (executionReviews.filter(item=>item.date>=shift(date,-28)&&['TEMPO','LACTATE_THRESHOLD','VO2MAX','SPEED'].includes((item.garminLabel??'').toUpperCase())&&(item.plannedKind==='easy'||item.plannedKind==='long')).length>=2 && future.some(w=>w.kind==='quality')) {
+    const affected=executionReviews.filter(item=>item.date>=shift(date,-28)&&['TEMPO','LACTATE_THRESHOLD','VO2MAX','SPEED'].includes((item.garminLabel??'').toUpperCase())&&(item.plannedKind==='easy'||item.plannedKind==='long'));
+    const before=future.find(w=>w.kind==='quality')!;
+    const after:PlannedWorkout={...before,title:`${before.title} · versione facile proposta`,kind:'easy',intensity:'unspecified'};
+    proposals.push(proposal({id:`${COACHING_RULESET_VERSION}:modify:${before.id}:${before.date}`,decision:'modify',severity:'caution',title:'Rivedere una seduta intensa futura',
+      explanation:`In ${affected.length} sedute collegate negli ultimi 28 giorni Garmin ha riportato etichette di sforzo elevate rispetto alle sedute facili/lunghe previste. Le etichette non dimostrano da sole fatica o intensità percepita. Proposta: rimuovere i blocchi di qualità da una seduta futura e mantenerla facile; nessun allenamento passato viene modificato.`,
+      reason_codes:['REPEATED_GARMIN_CLASSIFICATION_DIFFERENCE','HUMAN_REVIEW_REQUIRED'],evidence:[planEvidence,loadEvidence,recoveryEvidence],change:{before,after},alternatives:baseAlternatives,validUntil:validity}));
   } else if (missed.length >= rules.reviewAfterVerifiedMisses && future.some(w => w.kind === 'quality')) {
     const before = future.find(w => w.kind === 'quality')!;
     const after: PlannedWorkout = { ...before, title: `${before.title} · versione facile proposta`, kind: 'easy', intensity: 'unspecified' };
@@ -197,7 +215,7 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
     sessions: { eligible: past.length, completed: matched.length, missedVerified: missed.length, uncertain },
     runningLoad: load,
     performance: { status: perfStatus, changePercent: perf?.change ?? null, recentSamples: perf?.recent ?? 0, priorSamples: perf?.previous ?? 0 },
-    recovery: recoverySignals, proposals, limitations: [
+    recovery: recoverySignals, executionReviews, proposals, limitations: [
       'Obiettivo e piano sono input espliciti effimeri; non sono collegati a Planning persistente.',
       'Solo plannedWorkoutId collega un’attività a una seduta; la coincidenza di data non prova l’associazione.',
       'Le regole descrivono aderenza e calendario, non fatica, rischio o diagnosi. La soglia di revisione è configurabile e non clinica.',

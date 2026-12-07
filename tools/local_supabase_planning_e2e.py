@@ -38,7 +38,18 @@ RPC_FILES = (
     "supabase/migrations/0038_v42_coach_persistence.sql",
     "supabase/migrations/0039_v46_autonomous_coach.sql",
     "supabase/migrations/0040_v46_garmin_matching.sql",
+    "supabase/migrations/0041_v46_coach_evidence.sql",
 )
+
+
+def _local_port(name: str, default: int) -> int:
+    value = os.environ.get(name, str(default))
+    if not re.fullmatch(r"[0-9]{1,5}", value):
+        raise LocalTargetError("Porta locale E2E non valida")
+    port = int(value)
+    if not 1024 <= port <= 65535:
+        raise LocalTargetError("Porta locale E2E fuori intervallo")
+    return port
 
 
 def _credentials() -> tuple[dict[str, str], str]:
@@ -49,7 +60,7 @@ def _credentials() -> tuple[dict[str, str], str]:
         rest_url = os.environ.get("GCH_E2E_REST_URL", "")
         auth_url = os.environ.get("GCH_E2E_AUTH_URL", "")
         anon_key = os.environ.get("GCH_E2E_ANON_KEY", "")
-        if project_id not in ("gch-v41-planning-rpc-e2e", "gch-v46-coach-e2e", "gch-v46-coach-clean", "gch-v46-coach-final", "gch-v46-coach-final2", "gch-v46-coach-final3", "gch-v46-coach-final4", "gch-v46-coach-final5"):
+        if project_id not in ("gch-v41-planning-rpc-e2e", "gch-v46-coach-e2e", "gch-v46-coach-clean", "gch-v46-coach-final", "gch-v46-coach-final2", "gch-v46-coach-final3", "gch-v46-coach-final4", "gch-v46-coach-final5", "gch-v46-coach-final6"):
             raise LocalTargetError("Project id Docker effimero non autorizzato")
         expected_rest = f"http://supabase_rest_{project_id}:3000"
         expected_auth = f"http://supabase_auth_{project_id}:9999"
@@ -97,18 +108,21 @@ def _credentials() -> tuple[dict[str, str], str]:
     env = read_cli_env(status.stdout)
     api = urlsplit(env["API_URL"])
     dsn = urlsplit(env["DB_URL"])
-    if (env["API_URL"] != API_URL_EXPECTED
+    api_port = _local_port("GCH_E2E_API_PORT", 54331)
+    db_port = _local_port("GCH_E2E_DB_PORT", 54332)
+    expected_api_url = f"http://127.0.0.1:{api_port}"
+    if (env["API_URL"] != expected_api_url
             or (api.scheme, api.hostname, api.port, api.path, api.query, api.fragment) !=
-            ("http", "127.0.0.1", 54331, "", "", "")
+            ("http", "127.0.0.1", api_port, "", "", "")
             or dsn.scheme not in ("postgres", "postgresql")
-            or dsn.hostname != "127.0.0.1" or dsn.port != DB_PORT_EXPECTED
+            or dsn.hostname != "127.0.0.1" or dsn.port != db_port
             or dsn.path != "/postgres" or dsn.username != "postgres"
             or not dsn.password or dsn.query or dsn.fragment):
         raise LocalTargetError("Target locale fuori dai binding attesi")
     if not env["ANON_KEY"] or "\n" in env["ANON_KEY"]:
         raise LocalTargetError("Chiave locale publishable non disponibile")
     options = {
-        "host": "127.0.0.1", "port": DB_PORT_EXPECTED, "dbname": "postgres",
+        "host": "127.0.0.1", "port": db_port, "dbname": "postgres",
         "user": "postgres", "password": unquote(dsn.password), "connect_timeout": 10,
     }
     with psycopg.connect(make_conninfo(**options)) as conn:
@@ -190,7 +204,7 @@ def run() -> None:
                           "user":"postgres","password":os.environ["GCH_E2E_DB_PASSWORD"],"connect_timeout":10}
         else:
             dsn = urlsplit(env["DB_URL"])
-            db_options = {"host":"127.0.0.1","port":DB_PORT_EXPECTED,"dbname":"postgres",
+            db_options = {"host":"127.0.0.1","port":_local_port("GCH_E2E_DB_PORT", DB_PORT_EXPECTED),"dbname":"postgres",
                           "user":"postgres","password":unquote(dsn.password),"connect_timeout":10}
         with psycopg.connect(make_conninfo(**db_options)) as conn:
             current = conn.execute("SELECT system_identifier::text FROM pg_catalog.pg_control_system()").fetchone()[0]
@@ -212,23 +226,40 @@ def run() -> None:
             raise LocalTargetError("Snapshot Planning per la proposta non disponibile")
         proposal_revision = snapshot_before_proposal.json().get("revision")
         today_local = datetime.now(ZoneInfo("Europe/Rome")).date()
-        first_monday = today_local + timedelta(days=(7-today_local.weekday())%7)
+        first_monday = today_local - timedelta(days=today_local.weekday())
         week_end = first_monday + timedelta(days=6)
-        proposal_key = f"gch-plan/0.2.0:{secrets.token_hex(12)}"
+        proposal_key = f"gch-plan/0.3.0:{secrets.token_hex(12)}"
         proposal_config = {"name":"Synthetic generated plan","goal":"half_marathon","timezone":"Europe/Rome",
-                          "availability":{"sessionsPerWeek":2},
+                          "availability":{"sessionsPerWeek":3},
                           "mainRace":{"name":"Synthetic event","date":week_end.isoformat(),"targetTimeSeconds":7200}}
         proposal_evidence = {"source":"synthetic_fixture","completeWeeks":8}
-        proposal_plan = {"status":"ready","algorithmVersion":"gch-plan/0.2.0","proposalKey":proposal_key,
+        proposal_plan = {"status":"ready","algorithmVersion":"gch-plan/0.3.0","proposalKey":proposal_key,
           "startDate":first_monday.isoformat(),"endDate":week_end.isoformat(),"goal":"half_marathon",
           "goalAssessment":"Synthetic evidence only.","warnings":[],"missing":[],"issues":[],"weeks":[{
             "number":1,"start":first_monday.isoformat(),"end":week_end.isoformat(),"phase":"Base",
-            "targetDistanceM":5500,"targetSessions":2,"note":"Synthetic E2E plan.","workouts":[
-              {"id":"synthetic-easy","date":(first_monday+timedelta(days=1)).isoformat(),"weekStart":first_monday.isoformat(),"type":"easy","title":"Synthetic easy","purpose":"Fixture","distanceM":3000,"durationMinutes":None,"intensity":"Easy; no pace prescribed","warmup":None,"main":"Synthetic","cooldown":None,"notes":"","source":"derived"},
-              {"id":"synthetic-long","date":(first_monday+timedelta(days=4)).isoformat(),"weekStart":first_monday.isoformat(),"type":"long","title":"Synthetic long","purpose":"Fixture","distanceM":2500,"durationMinutes":None,"intensity":"Easy; no pace prescribed","warmup":None,"main":"Synthetic","cooldown":None,"notes":"","source":"derived"}
+            "targetDistanceM":7500,"targetSessions":3,"note":"Synthetic E2E plan.","workouts":[
+              {"id":"synthetic-easy","date":(first_monday+timedelta(days=1)).isoformat(),"weekStart":first_monday.isoformat(),"type":"easy","title":"Synthetic easy","purpose":"Fixture","distanceM":3000,"durationMinutes":30,"intensity":"Easy; no pace prescribed","warmup":None,"main":"Synthetic","cooldown":None,"notes":"","source":"derived"},
+              {"id":"synthetic-quality","date":(first_monday+timedelta(days=3)).isoformat(),"weekStart":first_monday.isoformat(),"type":"quality","title":"Synthetic quality","purpose":"Fixture","distanceM":2000,"durationMinutes":20,"intensity":"Observed template","warmup":"Warm up","main":"Synthetic structured","cooldown":"Cool down","notes":"synthetic structure","source":"observed","structuredBlocks":[{"type":"warmup","distanceM":500,"durationS":300},{"type":"active","distanceM":500,"durationS":150},{"type":"recovery","distanceM":250,"durationS":180},{"type":"active","distanceM":500,"durationS":150},{"type":"cooldown","distanceM":250,"durationS":300}]},
+              {"id":"synthetic-long","date":(first_monday+timedelta(days=5)).isoformat(),"weekStart":first_monday.isoformat(),"type":"long","title":"Synthetic long","purpose":"Fixture","distanceM":2500,"durationMinutes":None,"intensity":"Easy; no pace prescribed","warmup":None,"main":"Synthetic","cooldown":None,"notes":"","source":"derived"}
             ]}]}
         proposal_args={"p_proposal_key":proposal_key,"p_expected_api_revision":proposal_revision,
                        "p_config":proposal_config,"p_evidence":proposal_evidence,"p_plan":proposal_plan}
+        invalid_plan=json.loads(json.dumps(proposal_plan))
+        invalid_key=f"gch-plan/0.3.0:{secrets.token_hex(12)}"
+        invalid_plan["proposalKey"]=invalid_key
+        invalid_plan["weeks"][0]["workouts"][1]["structuredBlocks"][0].pop("durationS")
+        invalid_saved=_rpc(http,base,key,"planning_save_generated_plan_v1",{
+            **proposal_args,"p_proposal_key":invalid_key,"p_plan":invalid_plan},allowed_token)
+        invalid_saved_body=invalid_saved.json() if invalid_saved.headers.get("content-type","").startswith("application/json") else {}
+        invalid_proposal_id=invalid_saved_body.get("proposal_id") if invalid_saved.status_code==200 else None
+        if not isinstance(invalid_proposal_id,str):
+            raise LocalTargetError("Proposta sintetica malformata non persistita per il controllo di approvazione")
+        invalid_structure=_rpc(http,base,key,"planning_approve_generated_plan_v1",{
+            "p_proposal_id":invalid_proposal_id,"p_expected_revision":"1"},allowed_token)
+        invalid_body=invalid_structure.json() if invalid_structure.headers.get("content-type","").startswith("application/json") else {}
+        if invalid_structure.status_code!=400 or invalid_body.get("code")!="22023":
+            invalid_code=invalid_body.get("code") if isinstance(invalid_body,dict) else None
+            raise LocalTargetError(f"RPC non ha rifiutato il blocco workout incompleto (http={invalid_structure.status_code}, sqlstate={invalid_code if isinstance(invalid_code,str) else 'missing'})")
         proposal_saved=_rpc(http,base,key,"planning_save_generated_plan_v1",proposal_args,allowed_token)
         if proposal_saved.status_code!=200 or proposal_saved.json().get("status")!="pending" or proposal_saved.json().get("idempotent") is not False:
             body=proposal_saved.json() if proposal_saved.headers.get("content-type","").startswith("application/json") else {}
@@ -251,12 +282,18 @@ def run() -> None:
         if approval_replay.status_code!=200 or approval_replay.json().get("cycle_id")!=generated_cycle_id or approval_replay.json().get("idempotent") is not True:
             raise LocalTargetError("Replay approvazione non idempotente")
         generated_cycle=_rpc(http,base,key,"planning_get_cycle_v1",{"p_id":generated_cycle_id},allowed_token)
-        if generated_cycle.status_code!=200 or len(generated_cycle.json().get("weeks",[]))!=1 or len(generated_cycle.json().get("sessions",[]))!=2:
+        if generated_cycle.status_code!=200 or len(generated_cycle.json().get("weeks",[]))!=1 or len(generated_cycle.json().get("sessions",[]))!=3:
             raise LocalTargetError("Ciclo o sedute generate non persistiti")
         with psycopg.connect(make_conninfo(**db_options)) as conn:
             generated_goal=conn.execute("SELECT scope,metric,target::numeric,unit,direction,event_name FROM planning_private.training_goals WHERE cycle_id=%s",(generated_cycle_id,)).fetchone()
+            persisted_spec=conn.execute("SELECT workout_spec->>'version',jsonb_array_length(workout_spec->'blocks') FROM planning_private.planned_sessions WHERE cycle_id=%s AND session_type='quality'",(generated_cycle_id,)).fetchone()
         if generated_goal is None or generated_goal[:2]!=("race","race_time") or generated_goal[3:5]!=("s","lower_is_better") or generated_goal[5]!="Synthetic event" or float(generated_goal[2])!=7200:
             raise LocalTargetError("Obiettivo strutturato non persistito con ciclo approvato")
+        if persisted_spec != ("gch-workout-spec/1",5): raise LocalTargetError("Struttura workout non persistita nel Planning")
+        with psycopg.connect(make_conninfo(**db_options)) as conn:
+            softened=conn.execute("UPDATE planning_private.planned_sessions SET session_type='easy',title=title||' · versione facile proposta' WHERE cycle_id=%s AND session_type='quality' RETURNING workout_spec,description",(generated_cycle_id,)).fetchone()
+        if softened is None or softened[0] is not None or "blocchi di qualità sono stati rimossi" not in softened[1]:
+            raise LocalTargetError("La revisione quality→easy non ha rimosso la struttura di qualità persistita")
         # Writer-trigger matching only considers recent running rows with
         # distance/duration evidence. Strong unique matches link automatically;
         # multi-candidate rows remain explicit athlete decisions.
@@ -270,24 +307,36 @@ def run() -> None:
               "p_session_date":ambiguous_date,"p_sport":"running","p_session_type":"easy","p_title":f"Synthetic match candidate {ordinal}",
               "p_cycle_id":generated_cycle_id,"p_week_start":first_monday.isoformat(),"p_ordinal":ordinal,"p_target_distance_m":target},allowed_token)
             if created_match_session.status_code!=200: raise LocalTargetError("Seduta candidata sintetica non creata")
-        def insert_synthetic_activity(activity_id:int, day:date, summary:dict) -> None:
+        def insert_synthetic_activity(activity_id:int, day:date, summary:dict, timezone_name:str|None="Europe/Rome") -> None:
+            detail={"timeZoneUnitDTO":{"timeZone":timezone_name}} if timezone_name is not None else {}
             with psycopg.connect(make_conninfo(**db_options)) as conn:
                 conn.execute("INSERT INTO coaching.garmin_activities(activity_id,activity_date,activity_type,raw_data) VALUES (%s,%s,'running',%s) ON CONFLICT(activity_id) DO UPDATE SET raw_data=EXCLUDED.raw_data",
-                             (activity_id,day,json.dumps({"summary":summary})))
+                             (activity_id,day,json.dumps({"summary":{**summary,"startTimeLocal":f"{day.isoformat()} 06:00:00"},"detail":detail})))
         auto_activity_id=match_id_base+1; ambiguous_activity_id=match_id_base+2
         no_distance_activity_id=match_id_base+3; historical_activity_id=match_id_base+4
+        no_timezone_activity_id=match_id_base+5; wrong_timezone_activity_id=match_id_base+6
         insert_synthetic_activity(auto_activity_id,first_monday+timedelta(days=1),{"distance":3000,"duration":1800})
         insert_synthetic_activity(auto_activity_id,first_monday+timedelta(days=1),{"distance":3000,"duration":1800})
         insert_synthetic_activity(ambiguous_activity_id,first_monday,{"distance":4100,"duration":2400})
         insert_synthetic_activity(no_distance_activity_id,first_monday,{"duration":2400})
         insert_synthetic_activity(historical_activity_id,first_monday-timedelta(days=30),{"distance":3000,"duration":1800})
+        current_weekday=today_local.weekday()+1
+        for ordinal,title in ((4,"Missing timezone candidate"),(5,"Mismatched timezone candidate")):
+            created=_rpc(http,base,key,"planning_create_session_v1",{
+              "p_session_date":(first_monday+timedelta(days=current_weekday-1)).isoformat(),"p_sport":"running","p_session_type":"easy","p_title":title,
+              "p_cycle_id":generated_cycle_id,"p_week_start":first_monday.isoformat(),"p_ordinal":ordinal,"p_target_distance_m":3000,"p_target_duration_s":1800},allowed_token)
+            if created.status_code!=200: raise LocalTargetError("Seduta sintetica di controllo timezone non creata")
+        match_review_date=first_monday+timedelta(days=current_weekday-1)
+        insert_synthetic_activity(no_timezone_activity_id,match_review_date,{"distance":3000,"duration":1800},None)
+        insert_synthetic_activity(wrong_timezone_activity_id,match_review_date,{"distance":3000,"duration":1800},"UTC")
         with psycopg.connect(make_conninfo(**db_options)) as conn:
             automatic=conn.execute("SELECT count(*)::int,min(link_source),min(verification_state) FROM planning_private.session_activity_links WHERE activity_id=%s AND unlinked_at IS NULL",(auto_activity_id,)).fetchone()
             duplicate_count=conn.execute("SELECT count(*)::int FROM planning_private.session_activity_links WHERE activity_id=%s AND unlinked_at IS NULL",(auto_activity_id,)).fetchone()[0]
-            false_positive_count=conn.execute("SELECT count(*)::int FROM planning_private.session_activity_links WHERE activity_id IN (%s,%s) AND unlinked_at IS NULL",(no_distance_activity_id,historical_activity_id)).fetchone()[0]
+            false_positive_count=conn.execute("SELECT count(*)::int FROM planning_private.session_activity_links WHERE activity_id IN (%s,%s,%s,%s) AND unlinked_at IS NULL",(no_distance_activity_id,historical_activity_id,no_timezone_activity_id,wrong_timezone_activity_id)).fetchone()[0]
             suggestion_count=conn.execute("SELECT count(*)::int FROM planning_private.activity_match_suggestions WHERE activity_id=%s AND status='pending'",(ambiguous_activity_id,)).fetchone()[0]
-        if automatic!=(1,"garmin_match","verified") or duplicate_count!=1 or false_positive_count!=0 or suggestion_count!=2:
-            raise LocalTargetError(f"Matching synth non conforme (auto={automatic[0]}:{automatic[1]}:{automatic[2]}, duplicate={duplicate_count}, ambiguous={suggestion_count}, false_positive={false_positive_count})")
+            timezone_suggestions=conn.execute("SELECT count(*)::int FROM planning_private.activity_match_suggestions WHERE activity_id IN (%s,%s) AND status='pending'",(no_timezone_activity_id,wrong_timezone_activity_id)).fetchone()[0]
+        if automatic!=(1,"garmin_match","verified") or duplicate_count!=1 or false_positive_count!=0 or suggestion_count!=2 or timezone_suggestions!=4:
+            raise LocalTargetError(f"Matching synth non conforme (auto={automatic[0]}:{automatic[1]}:{automatic[2]}, duplicate={duplicate_count}, ambiguous={suggestion_count}, timezone_review={timezone_suggestions}, false_positive={false_positive_count})")
         suggested=_rpc(http,base,key,"planning_list_activity_match_suggestions_v1",{"p_limit":50,"p_expected_revision":None},allowed_token)
         candidate_rows=[row for row in suggested.json().get("rows",[]) if row.get("activity_id")==str(ambiguous_activity_id)] if suggested.status_code==200 else []
         if len(candidate_rows)!=2: raise LocalTargetError("Le associazioni ambigue non sono state presentate all'atleta")
@@ -311,7 +360,7 @@ def run() -> None:
         proposal_snapshot=_rpc(http,base,key,"planning_list_cycles_v1",{"p_limit":100},allowed_token)
         if proposal_snapshot.status_code!=200 or not proposal_snapshot.json().get("revision"):
             raise LocalTargetError("Snapshot Planning non disponibile per la nuova proposta")
-        reject_key=f"gch-plan/0.2.0:{secrets.token_hex(12)}"
+        reject_key=f"gch-plan/0.3.0:{secrets.token_hex(12)}"
         reject_args={**proposal_args,"p_proposal_key":reject_key,"p_expected_api_revision":proposal_snapshot.json()["revision"],"p_plan":{**proposal_plan,"proposalKey":reject_key}}
         rejected_save=_rpc(http,base,key,"planning_save_generated_plan_v1",reject_args,allowed_token)
         rejected_id=rejected_save.json().get("proposal_id") if rejected_save.status_code==200 else None
@@ -333,7 +382,7 @@ def run() -> None:
         with psycopg.connect(make_conninfo(**db_options)) as conn:
             rejection_events=conn.execute("SELECT count(*)::int FROM planning_private.generated_plan_events WHERE proposal_id=%s AND event_kind='rejected'",(rejected_id,)).fetchone()[0]
         if rejection_events!=1: raise LocalTargetError("Decisione di rifiuto non append-only o duplicata")
-        successor_key=f"gch-plan/0.2.0:{secrets.token_hex(12)}"
+        successor_key=f"gch-plan/0.3.0:{secrets.token_hex(12)}"
         successor_args={**proposal_args,"p_proposal_key":successor_key,"p_expected_api_revision":proposal_snapshot.json()["revision"],
                         "p_config":{**proposal_config,"name":"Synthetic successor plan"},
                         "p_plan":{**proposal_plan,"proposalKey":successor_key}}
@@ -346,6 +395,80 @@ def run() -> None:
         if not successor_cycle or len(cycle_states)!=2 or (generated_cycle_id,"archived") not in cycle_states or (successor_cycle,"active") not in cycle_states:
             raise LocalTargetError("La revisione approvata non ha archiviato atomicamente il ciclo precedente")
         print("category=generated_plan_persistence save=passed approval=passed rejection=passed replay=passed goal=passed sessions=2 supersession=passed")
+
+        # Exercise the production decision RPC's narrow quality-to-easy path
+        # using only synthetic rows and verified-empty activity coverage.
+        with psycopg.connect(make_conninfo(**db_options)) as conn:
+            miss_dates=[row[0] for row in conn.execute("""SELECT d::date FROM pg_catalog.generate_series(%s::date,%s::date,interval '1 day') d
+              WHERE NOT EXISTS (SELECT 1 FROM coaching.import_coverage c WHERE c.day=d::date AND c.source='activities')
+                AND NOT EXISTS (SELECT 1 FROM coaching.garmin_activities a WHERE a.activity_date=d::date AND a.activity_id>0)
+              ORDER BY d DESC LIMIT 2""",(today_local-timedelta(days=30),today_local-timedelta(days=9))).fetchall()]
+        if len(miss_dates)!=2: raise LocalTargetError("Due giornate sintetiche libere per attestare l'assenza non disponibili")
+        adaptation_start=min(miss_dates)
+        adaptation_end=today_local+timedelta(days=7)
+        adaptation_cycle_response=_rpc(http,base,key,"planning_create_cycle_v1",{
+          "p_name":"Synthetic adaptation cycle","p_start_date":adaptation_start.isoformat(),
+          "p_end_date":adaptation_end.isoformat(),"p_timezone":"Europe/Rome","p_status":"draft"},allowed_token)
+        adaptation_cycle=adaptation_cycle_response.json().get("cycle",{}) if adaptation_cycle_response.status_code==200 else {}
+        adaptation_cycle_id=adaptation_cycle.get("id")
+        if not isinstance(adaptation_cycle_id,str): raise LocalTargetError("Ciclo sintetico di adattamento non creato")
+        with psycopg.connect(make_conninfo(**db_options)) as conn:
+            for miss_date in miss_dates:
+                existing_activities=conn.execute("SELECT count(*)::int FROM coaching.garmin_activities WHERE activity_date=%s AND activity_id>0",(miss_date,)).fetchone()[0]
+                if existing_activities!=0: raise LocalTargetError("La fixture di adattamento non è vuota nei giorni scelti")
+                conn.execute("""INSERT INTO coaching.import_coverage
+                  (day,source,attempt_state,attempted_at,evidence,succeeded_at,item_count,quality,error_code,reconciliation,observed_count,missing_count)
+                  VALUES (%s,'activities','success_empty',pg_catalog.clock_timestamp(),'success_empty',pg_catalog.clock_timestamp(),0,'source_empty',NULL,'verified',0,0)
+                  ON CONFLICT(day,source) DO UPDATE SET attempt_state='success_empty',attempted_at=EXCLUDED.attempted_at,
+                    evidence='success_empty',succeeded_at=EXCLUDED.succeeded_at,item_count=0,quality='source_empty',error_code=NULL,
+                    reconciliation='verified',observed_count=0,missing_count=0""",(miss_date,))
+        for ordinal,miss_date in enumerate(miss_dates):
+            result=_rpc(http,base,key,"planning_create_session_v1",{
+              "p_session_date":miss_date.isoformat(),"p_sport":"running","p_session_type":"easy",
+              "p_title":f"Synthetic covered absence {ordinal}","p_cycle_id":adaptation_cycle_id,
+              "p_week_start":(miss_date-timedelta(days=miss_date.weekday())).isoformat(),"p_ordinal":ordinal,
+              "p_target_distance_m":3000},allowed_token)
+            if result.status_code!=200: raise LocalTargetError("Seduta sintetica con copertura verificata non creata")
+        future_quality_date=today_local+timedelta(days=1)
+        quality_result=_rpc(http,base,key,"planning_create_session_v1",{
+          "p_session_date":future_quality_date.isoformat(),"p_sport":"running","p_session_type":"quality",
+          "p_title":"Synthetic future quality","p_cycle_id":adaptation_cycle_id,
+          "p_week_start":(future_quality_date-timedelta(days=future_quality_date.weekday())).isoformat(),
+          "p_ordinal":3,"p_target_distance_m":5000,"p_target_duration_s":2400},allowed_token)
+        quality_session_id=quality_result.json().get("session",{}).get("id") if quality_result.status_code==200 else None
+        cycle_snapshot=_rpc(http,base,key,"planning_get_cycle_v1",{"p_id":adaptation_cycle_id},allowed_token)
+        api_snapshot=_rpc(http,base,key,"planning_list_cycles_v1",{"p_limit":100},allowed_token)
+        if not isinstance(quality_session_id,str) or cycle_snapshot.status_code!=200 or api_snapshot.status_code!=200:
+            raise LocalTargetError("Snapshot del ciclo sintetico di adattamento non disponibile")
+        quality_row=next((row for row in cycle_snapshot.json().get("sessions",[]) if row.get("id")==quality_session_id),None)
+        session_revision=quality_row.get("revision") if isinstance(quality_row,dict) else None
+        snapshot_revision=api_snapshot.json().get("revision")
+        with psycopg.connect(make_conninfo(**db_options)) as conn:
+            archive_revision=conn.execute("SELECT revision::text FROM coaching.intelligence_state WHERE singleton").fetchone()[0]
+        change_title="Synthetic future quality · versione facile proposta"
+        adaptation_args={"p_proposal_id":f"gch-coach-rules/0.1.0:modify:{quality_session_id}:{future_quality_date.isoformat()}",
+          "p_cycle_id":adaptation_cycle_id,"p_expected_cycle_revision":cycle_snapshot.json().get("cycle",{}).get("revision"),
+          "p_session_id":quality_session_id,"p_expected_session_revision":session_revision,
+          "p_expected_api_revision":snapshot_revision,"p_archive_revision":archive_revision,
+          "p_algorithm_version":"gch-coach-rules/0.1.0","p_reference_date":today_local.isoformat(),
+          "p_valid_until":(today_local+timedelta(days=7)).isoformat(),"p_decision":"approved",
+          "p_change":{"session_type":"easy","title":change_title}}
+        adaptation=_rpc(http,base,key,"planning_record_coach_decision_v1",adaptation_args,allowed_token)
+        adaptation_replay=_rpc(http,base,key,"planning_record_coach_decision_v1",adaptation_args,allowed_token)
+        if adaptation.status_code!=200 or adaptation.json().get("applied") is not True or adaptation.json().get("idempotent") is not False or adaptation.json().get("session",{}).get("session_type")!="easy":
+            adaptation_body=adaptation.json() if adaptation.headers.get("content-type","").startswith("application/json") else {}
+            adaptation_code=adaptation_body.get("code") if isinstance(adaptation_body,dict) else None
+            adaptation_message=adaptation_body.get("message") if isinstance(adaptation_body,dict) else None
+            safe_message=adaptation_message if isinstance(adaptation_message,str) and len(adaptation_message)<=120 else "unavailable"
+            raise LocalTargetError(f"Approvazione sintetica dell'adattamento non riuscita (http={adaptation.status_code}, sqlstate={adaptation_code if isinstance(adaptation_code,str) else 'missing'}, message={safe_message})")
+        if adaptation_replay.status_code!=200 or adaptation_replay.json().get("applied") is not True or adaptation_replay.json().get("idempotent") is not True:
+            raise LocalTargetError("Replay dell'adattamento non idempotente")
+        with psycopg.connect(make_conninfo(**db_options)) as conn:
+            persisted_adaptation=conn.execute("SELECT session_type,title,revision FROM planning_private.planned_sessions WHERE id=%s",(quality_session_id,)).fetchone()
+            audit_count=conn.execute("SELECT count(*)::int FROM planning_private.coach_decisions WHERE proposal_id=%s AND decision='approved'",(adaptation_args["p_proposal_id"],)).fetchone()[0]
+        if persisted_adaptation!=('easy',change_title,2) or audit_count!=1:
+            raise LocalTargetError("Adattamento non persistito atomicamente o cronologia duplicata")
+        print("category=coach_adaptation auth_rpc=passed approval=passed planning_update=passed audit=passed replay=passed")
 
         # Planning records and proposal history are owned by the account, even
         # though the existing allowlist permits both synthetic accounts.

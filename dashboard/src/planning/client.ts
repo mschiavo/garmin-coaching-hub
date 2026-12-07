@@ -12,7 +12,8 @@ export class PlanningError extends Error {
 }
 
 export type Cycle = { id: string; name: string; start_date: string; end_date: string; timezone: string; status: string; revision: string };
-export type Session = { id: string; cycle_id: string | null; week_start: string | null; session_date: string; sport: string; session_type: string; title: string; description: string | null; notes: string | null; target_distance_m: string | null; target_duration_s: string | null; status: 'planned' | 'completed' | 'skipped' | 'cancelled'; completion_kind: string | null; revision: string };
+export type WorkoutSpec = {version:'gch-workout-spec/1'; provenance:string; blocks:{type:'warmup'|'active'|'recovery'|'cooldown';distanceM:number|null;durationS:number|null}[]};
+export type Session = { id: string; cycle_id: string | null; week_start: string | null; session_date: string; sport: string; session_type: string; title: string; description: string | null; notes: string | null; target_distance_m: string | null; target_duration_s: string | null; workout_spec?: WorkoutSpec|null; status: 'planned' | 'completed' | 'skipped' | 'cancelled'; completion_kind: string | null; revision: string };
 export type CyclePage = { revision: string; count: number; has_more: boolean; next_cursor: string | null; rows: Cycle[] };
 export type SessionPage = { revision: string; count: number; has_more: boolean; next_cursor: string | null; rows: Session[] };
 export type ActivityLink = { id: string; session_id: string; activity_id: string; link_source: string; verification_state: string; linked_at: string; revision: string };
@@ -46,6 +47,15 @@ function parseSession(value: unknown): Session {
   const r = record(value);
   if (!uuid(r.id) || !(r.cycle_id === null || uuid(r.cycle_id)) || !nullableText(r.week_start) || (r.week_start !== null && !date(r.week_start)) || !date(r.session_date) || !['running', 'cycling', 'swimming', 'strength', 'other', 'rest'].includes(String(r.sport)) || !text(r.session_type) || r.session_type.trim() !== r.session_type || r.session_type.length > 60 || !text(r.title) || r.title.trim() !== r.title || r.title.length > 160 || !nullableText(r.description) || (typeof r.description === 'string' && r.description.length > 2000) || !nullableText(r.notes) || (typeof r.notes === 'string' && r.notes.length > 2000) || !nullableText(r.target_distance_m) || !nullableText(r.target_duration_s) || !['planned', 'completed', 'skipped', 'cancelled'].includes(String(r.status)) || !nullableText(r.completion_kind) || !positiveRevision(r.revision)) throw new PlanningError('invalid', 'Risposta Planning non valida.');
   for (const field of ['target_distance_m', 'target_duration_s']) if (r[field] !== null && !decimalTarget(r[field])) throw new PlanningError('invalid', 'Risposta Planning non valida.');
+  if (r.workout_spec !== undefined && r.workout_spec !== null) {
+    const spec=record(r.workout_spec);
+    if(spec.version!=='gch-workout-spec/1'||!text(spec.provenance)||spec.provenance.length>300||!Array.isArray(spec.blocks)||spec.blocks.length<1||spec.blocks.length>40||spec.blocks.some(value=>{
+      const block=record(value); const distance=block.distanceM; const duration=block.durationS;
+      return !['warmup','active','recovery','cooldown'].includes(String(block.type))||
+        !(distance===null||(typeof distance==='number'&&Number.isFinite(distance)&&distance>0&&distance<=100000))||
+        !(duration===null||(typeof duration==='number'&&Number.isFinite(duration)&&duration>0&&duration<=86400))||(distance===null&&duration===null);
+    })) throw new PlanningError('invalid','Struttura workout non valida.');
+  }
   return r as Session;
 }
 function parsePage<T>(value: unknown, parse: (row: unknown) => T): Page<T> {

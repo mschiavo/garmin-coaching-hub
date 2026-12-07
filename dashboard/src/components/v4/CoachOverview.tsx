@@ -65,6 +65,7 @@ export function CoachOverview({archive, loading, snapshot, cycle, goal, today, d
             {session.sport !== 'rest' && session.target_distance_m && <small> · {format(Number(session.target_distance_m)/1000)} km</small>}
             {session.sport !== 'rest' && session.target_duration_s && <small> · {format(Number(session.target_duration_s)/60)} min</small>}
             {session.description && session.sport !== 'rest' && <small>{session.description}</small>}
+            {session.workout_spec && <details><summary>Blocchi della seduta</summary><ol>{session.workout_spec.blocks.map((block,index)=><li key={`${session.id}:block:${index}`}>{block.type} · {block.distanceM===null?'distanza n/d':`${format(block.distanceM)} m`} · {block.durationS===null?'durata n/d':`${format(block.durationS/60)} min`}</li>)}</ol><small>Provenienza: {session.workout_spec.provenance}</small></details>}
           </li>)}</ul>}
         <p>{archive?.updated_at ? `Ultima sincronizzazione: ${new Date(archive.updated_at).toLocaleString('it-IT', {timeZone: timezone})}` : 'Sincronizzazione sconosciuta'}</p>
         {archive?.acquired && <p>Archivio acquisito {archive.acquired.start} — {archive.acquired.end} · revisione {archive.metadata?.revision}</p>}
@@ -76,6 +77,7 @@ export function CoachOverview({archive, loading, snapshot, cycle, goal, today, d
           {calendar.next.target_distance_m && <span> · {format(Number(calendar.next.target_distance_m)/1000)} km</span>}
           {calendar.next.target_duration_s && <span> · {format(Number(calendar.next.target_duration_s)/60)} min</span>}</p>
           {calendar.next.description && <p className="coach-center__workout-description">{calendar.next.description}</p>}
+          {calendar.next.workout_spec && <details><summary>Struttura verificata della seduta</summary><ol>{calendar.next.workout_spec.blocks.map((block,index)=><li key={`${calendar.next!.id}:block:${index}`}>{block.type} · {block.distanceM===null?'distanza n/d':`${format(block.distanceM)} m`} · {block.durationS===null?'durata n/d':`${format(block.durationS/60)} min`}</li>)}</ol></details>}
         </> : <p>Nessuna seduta successiva nel ciclo.</p>}
         {cycle && <p>Fuso del ciclo: {cycle.timezone}{cycle.timezone !== timezone && ' · diverso dall’archivio, decisioni sospese'}</p>}
       </section>

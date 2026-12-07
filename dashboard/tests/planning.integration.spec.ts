@@ -98,7 +98,7 @@ test('authenticated Planning creates, reloads, links Garmin activity and applies
   await page.setViewportSize(viewport);
   page.once('dialog', dialog => dialog.accept());
   await coach.getByRole('button', {name: 'Approva modifica'}).click();
-  await expect(coach.getByRole('status')).toContainText('Proposta approvata');
+  await expect(coach.getByText('Proposta approvata, applicata e registrata.', {exact: true})).toBeVisible();
   await coach.getByRole('button', {name: 'Apri Planning'}).click();
   const updatedTitle = `Qualità futura ${id} · versione facile proposta`;
   const updatedSession = page.getByRole('radio', {name: new RegExp(`${updatedTitle}.*easy`)});
@@ -132,7 +132,7 @@ test('authenticated user can reject and reload a persisted abstention decision',
   await coach.getByLabel('Ciclo Coach').selectOption(cycleId);
   page.once('dialog', dialog => dialog.accept());
   await coach.getByRole('button', {name: 'Rifiuta proposta'}).click();
-  await expect(coach.getByRole('status')).toContainText('Rifiuto registrato');
+  await expect(coach.getByText('Rifiuto registrato.', {exact: true})).toBeVisible();
   await expect(coach.getByText(/Esiste già una decisione condivisa/)).toBeVisible();
   await expect(coach.getByRole('button', {name: 'Rifiuta proposta'})).toBeDisabled();
   const rejection = page.getByRole('article').filter({hasText: `gch-coach-rules/0.1.0:abstain:insufficient-plan:${cycleId}`});

@@ -78,7 +78,7 @@ test('supports race goal and intermediate races while flagging taper for review 
 test('does not extrapolate performance from a different event distance',()=>{
   const config={...baseConfig(3),goal:'half_marathon',mainRace:{id:'main',name:'Half',date:'2026-04-05',distance:'half_marathon',priority:'primary',targetTimeSeconds:6000}};
   const plan=generatePlan(config,evidence({observedPerformance:{distanceM:10000,durationS:2800,source:'verified 10k'}}),'2026-01-01');
-  assert.match(plan.goalAssessment,/altra distanza/);
+  assert.match(plan.goalAssessment,/distanze differenti/);
 });
 
 test('rejects incoherent availability, race chronology, and duplicate event dates',()=>{
@@ -109,6 +109,67 @@ test('keeps target pace absent when comparable evidence is unavailable',()=>{
   assert.ok(plan.weeks.flatMap(w=>w.workouts).filter(w=>!['race','rest'].includes(w.type)).every(w=>/Facile.*ritmo o zona non prescritti/.test(w.intensity)));
 });
 
+test('only schedules quality by reusing a complete recent structured Garmin template at or below observed cadence',()=>{
+  const config={...baseConfig(3),goal:'half_marathon',mainRace:{id:'main',name:'Race',date:'2026-04-05',distance:'half_marathon',priority:'primary',targetTimeSeconds:null}};
+  const template={sourceActivityDate:'2025-12-01',distanceM:5000,durationS:1800,label:'TEMPO',blocks:[
+    {type:'warmup',distanceM:1000,durationS:420},{type:'active',distanceM:1000,durationS:330},
+    {type:'recovery',distanceM:250,durationS:150},{type:'active',distanceM:1000,durationS:330},
+    {type:'cooldown',distanceM:1750,durationS:570},
+  ]};
+  const plan=generatePlan(config,evidence({qualityTemplate:template,qualitySessionsInWindow:2}),'2026-01-01');
+  assert.equal(plan.status,'ready');
+  const weeks=plan.weeks.filter(week=>week.workouts.some(workout=>workout.type==='quality'));
+  assert.deepEqual(weeks.map(week=>week.number),[4,8]);
+  const quality=weeks.flatMap(week=>week.workouts).find(workout=>workout.type==='quality');
+  assert.deepEqual(quality.structuredBlocks,template.blocks);
+  assert.equal(quality.distanceM,template.distanceM);
+  assert.equal(quality.durationMinutes,30);
+  assert.match(quality.intensity,/Classificazione Garmin: TEMPO/);
+  assert.ok(plan.weeks.every(week=>week.workouts.filter(workout=>workout.type==='quality').length<=1));
+});
+
+test('does not create quality from a Garmin label without a recent ordered workout template',()=>{
+  const plan=generatePlan(baseConfig(3),evidence({qualityTemplate:null,qualitySessionsInWindow:0}),'2026-01-01');
+  assert.equal(plan.status,'ready');
+  assert.equal(plan.weeks.flatMap(week=>week.workouts).some(workout=>workout.type==='quality'),false);
+  assert.ok(plan.warnings.some(warning=>/non vengono inventati intervalli/.test(warning)));
+});
+
+test('uses repeated verified effort labels only for a conservative qualitative progression, never invented intervals',()=>{
+  const plan=generatePlan(baseConfig(3),evidence({qualityTemplate:null,qualitySessionsInWindow:0,qualityExposureCountInWindow:4}),'2026-01-01');
+  const quality=plan.weeks.flatMap(week=>week.workouts).filter(workout=>workout.type==='quality');
+  assert.equal(quality.length,6);
+  assert.ok(quality.every(workout=>workout.source==='derived'&&workout.structuredBlocks===undefined));
+  assert.ok(quality.every(workout=>/frasi brevi/.test(workout.main)&&/ritmo e zone non prescritti/.test(workout.intensity)));
+  assert.ok(quality.every(workout=>workout.durationMinutes===null));
+  assert.ok(plan.warnings.some(warning=>/non rivelano la struttura originale/.test(warning)));
+  const noRecovery=generatePlan(baseConfig(3),evidence({qualityTemplate:null,qualitySessionsInWindow:0,qualityExposureCountInWindow:4,recoveryCoverage:'partial'}),'2026-01-01');
+  assert.equal(noRecovery.weeks.flatMap(week=>week.workouts).some(workout=>workout.type==='quality'),false);
+  const twoSessions=generatePlan(baseConfig(2),evidence({qualityTemplate:null,qualitySessionsInWindow:0,qualityExposureCountInWindow:4}),'2026-01-01');
+  assert.equal(twoSessions.weeks.flatMap(week=>week.workouts).some(workout=>workout.type==='quality'),false);
+});
+
+test('race plausibility uses only Garmin activities explicitly classified as races',()=>{
+  const activities=[{id:'100',date:'2026-06-20',type:'running',name:'normal run',distance_m:21000,duration_s:7000,average_hr:null,event_type:'training'}];
+  const coverage=[];
+  for(let offset=7;offset<=91;offset++){
+    const date=new Date(Date.parse('2026-06-30T12:00:00Z')-offset*86400000).toISOString().slice(0,10);
+    coverage.push({date,source:'activities',attempt_state:'success_empty'});
+  }
+  const archive={activities,daily:[],updated_at:null,metadata:null,coverage,requested:null,acquired:null};
+  const noRace=extractBaselineEvidence(archive,'2026-06-30');
+  assert.equal(noRace.observedPerformance,null);
+  const raced=extractBaselineEvidence({...archive,activities:[{...activities[0],event_type:'race'}]},'2026-06-30');
+  assert.equal(raced.observedPerformance.distanceM,21000);
+  assert.equal(raced.observedRacePerformances.length,1);
+  assert.match(raced.observedPerformance.source,/attività Garmin classificata gara/);
+  const config={...baseConfig(3),goal:'half_marathon',mainRace:{id:'half',name:'Half',date:'2026-08-01',distance:'half_marathon',priority:'primary',targetTimeSeconds:7200}};
+  const raceRows=[{...activities[0],id:'short-race',date:'2026-06-25',distance_m:10000,duration_s:3000,event_type:'race'},
+    {...activities[0],id:'half-race',date:'2026-06-20',distance_m:21097.5,duration_s:7600,event_type:'race'}];
+  const raceEvidence=extractBaselineEvidence({...archive,activities:raceRows},'2026-06-30');
+  assert.match(generatePlan(config,evidence({...raceEvidence,weeklyDistanceM:24000,completeWeekCount:8,source:'verified_archive',recentLongestRunM:12000,recentLongestRunDays:5}),'2026-06-30').goalAssessment,/più ambizioso/);
+});
+
 
 test('derives baseline only from complete activity-coverage weeks and preserves unknown data',()=>{
   const activities=[]; const coverage=[];
@@ -125,4 +186,23 @@ test('derives baseline only from complete activity-coverage weeks and preserves 
   assert.equal(incomplete.weeklyDistanceM,null);
   assert.equal(incomplete.source,'missing');
   assert.equal(incomplete.recoveryCoverage,'unknown');
+});
+
+test('counts recent Garmin effort labels only when all eight weeks are covered and continuity is established',()=>{
+  const today='2026-06-30'; const coverage=[];
+  for(let offset=1;offset<=91;offset++){
+    const date=new Date(Date.parse(`${today}T12:00:00Z`)-offset*86400000).toISOString().slice(0,10);
+    coverage.push({date,source:'activities',attempt_state:'success_empty'});
+  }
+  const rows=[
+    {id:'quality-a',date:'2026-06-20',type:'running',distance_m:7000,duration_s:2400,training_effect_label:'VO2MAX',event_type:'training',workout_splits:null},
+    {id:'quality-b',date:'2026-06-25',type:'running',distance_m:8000,duration_s:2700,training_effect_label:'TEMPO',event_type:'training',workout_splits:null},
+    {id:'easy-a',date:'2026-06-10',type:'running',distance_m:6000,duration_s:2200,training_effect_label:'AEROBIC_BASE',event_type:'training',workout_splits:null},
+    {id:'easy-b',date:'2026-06-15',type:'running',distance_m:6500,duration_s:2300,training_effect_label:'AEROBIC_BASE',event_type:'training',workout_splits:null},
+  ];
+  const archive={activities:rows,daily:[],updated_at:null,metadata:null,coverage,requested:null,acquired:null};
+  const result=extractBaselineEvidence(archive,today);
+  assert.equal(result.qualityExposureCountInWindow,2);
+  assert.equal(result.qualityTemplate,null);
+  assert.equal(extractBaselineEvidence({...archive,coverage:coverage.filter(row=>row.date<'2026-05-06')},today).qualityExposureCountInWindow,0);
 });

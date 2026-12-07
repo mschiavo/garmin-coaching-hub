@@ -47,6 +47,25 @@ test('an explicit matching activity is evidence of completion even when daily di
   assert.equal(result.sessions.uncertain, 0);
 });
 
+test('reviews linked Garmin execution descriptively and proposes one reviewed easy conversion only after repeated device labels', () => {
+  const pastWorkouts=[
+    {...workouts[0],id:'easy-a',date:'2026-11-10',distanceM:7000},
+    {...workouts[0],id:'easy-b',date:'2026-11-18',distanceM:7000},
+    {...workouts[0],id:'easy-c',date:'2026-11-23',distanceM:7000},
+  ];
+  const activities=pastWorkouts.map((workout,index)=>({...activity(`label-${index}`,workout.date,workout.id),distance_m:7300,duration_s:2500,training_effect_label:index?'TEMPO':'VO2MAX'}));
+  const result=assessTraining({...base,workouts:[...pastWorkouts,workouts[2]],activities,coverage:[]});
+  const review=result.executionReviews?.find(item=>item.workoutId==='easy-c');
+  assert.equal(review?.garminLabel,'TEMPO');
+  assert.equal(review?.distanceDifferenceM,300);
+  assert.equal(review?.durationDifferenceS,400);
+  assert.match(review?.interpretation??'',/etichetta del dispositivo/);
+  assert.equal(result.proposals[0].decision,'modify');
+  assert.equal(result.proposals[0].change?.before.id,'future-quality');
+  assert.equal(result.proposals[0].change?.after.kind,'easy');
+  assert.ok(result.proposals[0].reason_codes.includes('REPEATED_GARMIN_CLASSIFICATION_DIFFERENCE'));
+});
+
 test('proposes one conservative future change after repeated verified deviations; never catches sessions up', () => {
   const input = { ...base, referenceDate: '2026-11-28' };
   const first = assessTraining(input);

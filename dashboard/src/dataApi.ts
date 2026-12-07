@@ -78,7 +78,10 @@ function cursorFor(kind: Collection, row: ActivityRow | DailyRow | Coverage): Cu
   if (kind === 'activities') {
     const activity = row as ActivityRow;
     if (!activityId(activity.id) || !hasMetrics(activity, ['distance_m','duration_s','average_hr', ...extendedFields.map(([key]) => key)]) ||
-      ![activity.name,activity.type].every(value => value === null || typeof value === 'string')) throw new ArchiveError('schema');
+      ![activity.name,activity.type,activity.training_effect_label,activity.event_type].every(value => value === undefined || value === null || typeof value === 'string') ||
+      (activity.training_effect_label != null && !['RECOVERY','AEROBIC_BASE','TEMPO','LACTATE_THRESHOLD','VO2MAX','SPEED'].includes(activity.training_effect_label)) ||
+      (activity.event_type != null && !['race','training','uncategorized'].includes(activity.event_type)) ||
+      (activity.workout_splits !== undefined && activity.workout_splits !== null && (!Array.isArray(activity.workout_splits) || activity.workout_splits.length > 40 || activity.workout_splits.some(split => !split || typeof split.type !== 'string' || split.type.length > 40 || ![split.distance_m,split.duration_s].every(numberOrNull))))) throw new ArchiveError('schema');
     return { date: row.date, key: String(activity.id) };
   }
   if (kind === 'coverage') {

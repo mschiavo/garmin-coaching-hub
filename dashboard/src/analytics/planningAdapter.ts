@@ -33,7 +33,7 @@ export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links
   const limitations = [
     'Nessun obiettivo gara o target di allenamento è assunto se non è persistito e fornito da un contratto API.',
     'La copertura è considerata verificata solo con metadati API V2 reliability e conteggi riconciliati per la giornata.',
-    'Durata, intensità e tipologia non presenti nei campi Planning restano non specificate.',
+    'Durata/intensità mancanti restano non specificate; le etichette Garmin sono riportate come classificazioni del dispositivo, non come misure certe dello sforzo.',
     'Le gare o gli eventi sono mostrati nel calendario ma non sono conteggiati come normali sedute di allenamento nell’adattamento.',
     'Una proposta può essere applicata solo attraverso la validazione atomica e la revisione globale della RPC.',
   ];
@@ -66,7 +66,8 @@ export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links
     workouts.push({
       id: session.id, date: session.session_date, title: session.title, kind,
       durationMinutes: session.target_duration_s == null ? null : Number(session.target_duration_s) / 60,
-      intensity: 'unspecified' as const,
+      distanceM: session.target_distance_m == null ? null : Number(session.target_distance_m),
+      intensity: (kind==='easy'||kind==='long'?'easy':'unspecified') as 'easy'|'unspecified',
       status: session.status === 'completed' ? 'completed' as const : session.status === 'cancelled' ? 'cancelled' as const : session.status === 'skipped' ? 'skipped' as const : 'planned' as const,
     });
   }
