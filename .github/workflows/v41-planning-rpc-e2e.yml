@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feature/v4-visual-foundation
+      - feature/v4-6-autonomous-coach
     paths:
       - .github/workflows/v41-planning-rpc-e2e.yml
       - dashboard/src/components/v4/PlanningWorkspace.tsx
@@ -19,6 +20,7 @@ on:
       - dashboard/src/dataApi.ts
       - dashboard/src/main.tsx
       - dashboard/src/analytics/coaching.ts
+      - dashboard/src/analytics/planGenerator.ts
       - dashboard/src/components/v4/v4-components.css
       - dashboard/src/analytics/planningAdapter.ts
       - dashboard/src/planning/client.ts
@@ -26,13 +28,17 @@ on:
       - dashboard/tests/data-intelligence.spec.ts
       - dashboard/tests/supabase.integration.spec.ts
       - dashboard/tests/coaching.test.mjs
+      - dashboard/tests/plan-generator.test.mjs
       - dashboard/tests/planning.test.mjs
       - dashboard/playwright.integration.config.ts
       - dashboard/package.json
       - dashboard/package-lock.json
       - tools/local_supabase_e2e.py
       - tools/local_supabase_planning_e2e.py
+      - tools/coach_writer_test_harness.py
       - tools/staging_fixture.py
+      - sync_garmin.py
+      - garmin_coverage.py
       - supabase/bootstrap.sql
       - supabase/dashboard.sql
       - supabase/migrations/0034_data_intelligence.sql
@@ -40,6 +46,12 @@ on:
       - supabase/migrations/0036_v41_planning.sql
       - supabase/migrations/0037_v41_planning_rpc.sql
       - supabase/migrations/0038_v42_coach_persistence.sql
+      - supabase/migrations/0039_v46_autonomous_coach.sql
+      - supabase/migrations/0040_v46_garmin_matching.sql
+      - supabase/migrations/0041_v46_coach_evidence.sql
+      - supabase/migrations/0042_v46_reconciliation_safety.sql
+      - supabase/migrations/0043_v46_recovery_decisions.sql
+      - supabase/migrations/0044_v46_race_goal_deadline.sql
       - tests/test_v41_planning_e2e_workflow.py
       - tests/test_v41_planning_rpc_contract.py
       - tests/sql/v41_planning_contract.py

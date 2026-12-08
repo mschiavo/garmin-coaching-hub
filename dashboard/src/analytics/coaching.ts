@@ -27,7 +27,7 @@ export type CoachProposal = {
 export type TrainingAssessment = {
   algorithmVersion: string; referenceDate: string; status: EvidenceStatus; situation: string;
   rulesApplied: { reviewAfterVerifiedMisses: number; proposalHorizonDays: number };
-  sessions: { eligible: number; completed: number; missedVerified: number; uncertain: number };
+  sessions: { eligible: number; completed: number; missedVerified: number; skippedExplicit: number; uncertain: number };
   runningLoad: ReturnType<typeof advancedLoad>;
   performance: { status: EvidenceStatus; changePercent: number | null; recentSamples: number; priorSamples: number };
   recovery: RecoverySignal[];
@@ -38,6 +38,7 @@ export type TrainingAssessment = {
 export type CoachingInput = {
   goal: AthleteGoal | null; cycle: PlanCycle | null; workouts: PlannedWorkout[];
   activities: ObservedActivity[]; daily: DailyRow[]; coverage: CoverageEvidence[];
+  recoveryCoverage?: CoverageEvidence[];
   activityArchiveAnomalies?: boolean;
   referenceDate: string; rules?: { reviewAfterVerifiedMisses?: number; proposalHorizonDays?: number };
 };
@@ -59,6 +60,54 @@ const uniqueById = <T extends { id: string | number }>(rows: T[]) => {
   }
   return { rows: [...map.values()].filter(row => !conflicts.has(String(row.id))), conflicts };
 };
+
+const quantile=(values:number[],fraction:number)=>{
+  const sorted=[...values].sort((a,b)=>a-b);
+  if(!sorted.length)return null;
+  const index=(sorted.length-1)*fraction;const low=Math.floor(index);const high=Math.ceil(index);
+  return sorted[low]+(sorted[high]-sorted[low])*(index-low);
+};
+
+function persistentRecoveryDeviation(daily:DailyRow[],coverage:CoverageEvidence[],reference:string){
+  const metricSource={hrv:'hrv',sleep_h:'sleep',bb_charged:'body_battery',resting_hr:'daily_summary',stress:'stress'} as const;
+  const adverseDirection={hrv:'low',sleep_h:'low',bb_charged:'low',resting_hr:'high',stress:'high'} as const;
+  const coverageByKey=new Map(coverage.map(row=>[`${row.date}:${row.source}`,row.status]));
+  const valuesByDay=new Map(daily.map(row=>[row.date,row]));
+  const covered=(day:string,source:string)=>coverageByKey.get(`${day}:${source}`)==='available';
+  const recentDates=Array.from({length:5},(_,i)=>shift(reference,-5+i)).filter(day=>day<reference);
+  const fullyCoveredRecent=recentDates.filter(day=>Object.values(metricSource).every(source=>covered(day,source)));
+  if(fullyCoveredRecent.length<4)return {qualified:false,days:fullyCoveredRecent.length,metrics:0,sampleCount:0};
+  let qualifiedDays=0;let contributingMetrics=new Set<string>();let baselineSamples=0;
+  for(const [key,source] of Object.entries(metricSource) as [keyof typeof metricSource,string][]){
+    const baselineDays=Array.from({length:28},(_,i)=>shift(reference,-33+i)).filter(day=>covered(day,source));
+    const baseline=baselineDays.map(day=>valuesByDay.get(day)?.[key]).filter((value):value is number=>typeof value==='number'&&Number.isFinite(value));
+    if(baseline.length<14)continue;
+    baselineSamples=Math.max(baselineSamples,baseline.length);
+    const q1=quantile(baseline,.25);const q3=quantile(baseline,.75);
+    if(q1===null||q3===null||q3<=q1)continue;
+    const spread=q3-q1;
+    const lower=q1-1.5*spread;const upper=q3+1.5*spread;
+    const recentOutliers=new Set<string>();
+    for(const day of fullyCoveredRecent){
+      const value=valuesByDay.get(day)?.[key];if(typeof value!=='number'||!Number.isFinite(value))continue;
+      if((adverseDirection[key]==='low'&&value<lower)||(adverseDirection[key]==='high'&&value>upper))recentOutliers.add(day);
+    }
+    if(recentOutliers.size>=3)contributingMetrics.add(key);
+  }
+  for(const day of fullyCoveredRecent){
+    const flagged=Object.entries(metricSource).filter(([rawKey,source])=>{
+      const key=rawKey as keyof typeof metricSource;
+      const baselineDays=Array.from({length:28},(_,i)=>shift(reference,-33+i)).filter(item=>covered(item,source));
+      const baseline=baselineDays.map(item=>valuesByDay.get(item)?.[key]).filter((value):value is number=>typeof value==='number'&&Number.isFinite(value));
+      if(baseline.length<14)return false;
+      const q1=quantile(baseline,.25);const q3=quantile(baseline,.75);const value=valuesByDay.get(day)?.[key];
+      if(q1===null||q3===null||q3<=q1||typeof value!=='number')return false;
+      const spread=q3-q1;return adverseDirection[key]==='low'?value<q1-1.5*spread:value>q3+1.5*spread;
+    });
+    if(flagged.length>=2)qualifiedDays++;
+  }
+  return {qualified:qualifiedDays>=3&&contributingMetrics.size>=2,days:qualifiedDays,metrics:contributingMetrics.size,sampleCount:baselineSamples};
+}
 
 function proposal(input: Omit<CoachProposal, 'algorithmVersion' | 'requiresHumanApproval'>): CoachProposal {
   return { ...input, algorithmVersion: COACHING_RULESET_VERSION, requiresHumanApproval: true };
@@ -123,8 +172,9 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
     baselineSampleCount: signal.baselineCount, status: signal.latest ? 'available' : 'unknown',
     source: 'daily_summary', observedOn: signal.latest?.date ?? null,
   }));
+  const recoveryPattern=persistentRecoveryDeviation(input.daily,input.recoveryCoverage??[],date);
 
-  const past = workouts.rows.filter(w => w.status !== 'cancelled' && w.status !== 'skipped' && w.date < date && (!input.cycle || (w.date >= input.cycle.start && w.date <= input.cycle.end)))
+  const past = workouts.rows.filter(w => w.status !== 'cancelled' && w.date < date && (!input.cycle || (w.date >= input.cycle.start && w.date <= input.cycle.end)))
     .sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
   const future = workouts.rows.filter(w => w.status === 'planned' && w.date >= date && w.date <= futureEnd).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
   const activityByWorkout = new Map<string, ObservedActivity[]>();
@@ -133,7 +183,7 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
     const list = activityByWorkout.get(activity.plannedWorkoutId) ?? [];
     list.push(activity); activityByWorkout.set(activity.plannedWorkoutId, list);
   }
-  const matched = past.filter(w => activityByWorkout.has(w.id) && activityByWorkout.get(w.id)!.length === 1);
+  const matched = past.filter(w => w.status !== 'skipped' && activityByWorkout.has(w.id) && activityByWorkout.get(w.id)!.length === 1);
   const executionReviews=matched.map(workout=>{
     const activity=activityByWorkout.get(workout.id)![0];
     const highGarminLabel=activity.training_effect_label&&['TEMPO','LACTATE_THRESHOLD','VO2MAX','SPEED'].includes(activity.training_effect_label.toUpperCase());
@@ -144,12 +194,13 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
       : distanceDifferenceM!==null||durationDifferenceS!==null?'Confronto descrittivo basato sui campi disponibili; non valuta da solo la qualità dell’allenamento.':'Dati insufficienti per confrontare la seduta.';
     return {workoutId:workout.id,date:workout.date,title:workout.title,plannedKind:workout.kind,garminLabel:activity.training_effect_label??null,distanceDifferenceM,durationDifferenceS,interpretation};
   });
-  const missed = past.filter(w => w.status === 'planned' && !activityByWorkout.has(w.id) && coverageMap.get(w.date)?.status === 'available');
+  const skippedExplicit = past.filter(w => w.status === 'skipped');
+  const missed = past.filter(w => w.status === 'skipped' || (w.status === 'planned' && !activityByWorkout.has(w.id) && coverageMap.get(w.date)?.status === 'available'));
   const uncertain = past.length - matched.length - missed.length;
   const sessionStatus: EvidenceStatus = invalid ? 'invalid' : past.length === 0 ? 'unknown' : uncertain ? 'partial' : 'available';
   const evidence = (code: string, status: EvidenceStatus, summary: string, sources: string[], sampleCount: number, period: Period | null): ProposalEvidence => ({ code, status, summary, sources, sampleCount, period });
   const planEvidence = evidence('PLAN_VS_ACTUAL', sessionStatus,
-    `${matched.length} sedute associate esplicitamente; ${missed.length} sedute senza attività in giornate coperte; ${uncertain} non valutabili.`,
+    `${matched.length} sedute associate; ${skippedExplicit.length} segnate esplicitamente come saltate; ${missed.length-skippedExplicit.length} senza attività in giornate coperte; ${uncertain} non valutabili.`,
     [input.cycle?.provenance ?? 'piano fornito in input', 'attività con plannedWorkoutId esplicito', 'copertura attività per giorno'], past.length, past.length ? { start: past[0].date, end: past[past.length - 1].date } : null);
   const goalEvidence = evidence('ATHLETE_GOAL', input.goal ? 'available' : 'unknown',
     input.goal ? `Obiettivo ${input.goal.kind}: target ${input.goal.target ?? 'non impostato'} ${input.goal.unit}${input.goal.targetDate ? ` · data ${input.goal.targetDate}` : ''}.` : 'Nessun obiettivo atleta configurato nell’input.',
@@ -157,9 +208,11 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
   const loadEvidence = evidence('RUNNING_VOLUME', load.totals7.distanceComplete ? 'available' : load.totals7.runs ? 'partial' : 'unknown',
     load.totals7.km === null ? 'Volume non quantificabile con copertura e distanze complete.' : `${load.totals7.km.toFixed(1)} km registrati nella finestra; misura descrittiva, non carico fisiologico.`,
     ['analytics/load.ts', 'attività archiviate', 'copertura attività'], load.totals7.distanceCount, load.last7);
-  const recoveryEvidence = evidence('RECOVERY_CONTEXT', input.daily.length ? 'partial' : 'unknown',
-    'Le misure recovery sono mostrate come contesto descrittivo e non determinano da sole una prescrizione.',
-    ['analytics/recovery.ts', 'daily_summary'], input.daily.length, priorDays);
+  const recoveryEvidence = evidence('RECOVERY_CONTEXT', recoveryPattern.qualified ? 'available' : input.recoveryCoverage?.length ? 'partial' : 'unknown',
+    recoveryPattern.qualified
+      ? `Più metriche individuali hanno mostrato outlier concordi in ${recoveryPattern.days} giornate su 5, contro almeno ${recoveryPattern.sampleCount} misure personali precedenti. È un segnale descrittivo per revisione, non una diagnosi.`
+      : 'Le misure Recovery sono contesto descrittivo. Non emerge un pattern multi-metrica verificato che giustifichi una modifica.',
+    ['HRV, sonno, Body Battery, FC a riposo e stress con coverage giornaliera verificata', 'baseline individuale di 28 giorni'], recoveryPattern.sampleCount || input.daily.length, priorDays);
   const performanceSources = new Set(perf?.runs.map(({row}) => row.provenance || 'Attività fornite in input'));
   if (perf) {
     for (const row of coverageMap.values()) {
@@ -187,6 +240,12 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
   } else if (input.goal?.kind === 'race' && input.goal.targetDate && input.goal.targetDate >= date && input.goal.targetDate <= futureEnd) {
     proposals.push(proposal({ id: `${COACHING_RULESET_VERSION}:abstain:event:${input.goal.id}:${input.goal.targetDate}`, decision: 'abstain', severity: 'caution', title: 'Gara nell’orizzonte di valutazione',
       explanation: 'La gara indicata è entro i prossimi sette giorni. Questo MVP non dispone di regole specifiche di tapering o post-gara: non modifica sedute vicino all’evento e richiede revisione umana.', reason_codes: ['GOAL_EVENT_WITHIN_HORIZON', 'EVENT_CONTEXT_UNMODELED'], evidence: [planEvidence, loadEvidence, recoveryEvidence, goalEvidence], change: null, alternatives: ['Confermare il piano gara e il recupero con atleta/coach.'], validUntil: validity }));
+  } else if (recoveryPattern.qualified && future.some(w=>w.kind==='quality')) {
+    const before=future.find(w=>w.kind==='quality')!;
+    const after:PlannedWorkout={...before,title:`${before.title} · versione facile proposta`,kind:'easy',intensity:'unspecified'};
+    proposals.push(proposal({id:`gch-coach-recovery/0.1.0:modify:${before.id}:${before.date}`,decision:'modify',severity:'caution',title:'Rivedere una seduta intensa per il recupero',
+      explanation:`In ${recoveryPattern.days} delle ultime 5 giornate complete, almeno due misure si sono collocate oltre la variabilità abituale individuale; servono almeno 14 campioni precedenti per metrica. Proposta: rendere facile una sola seduta futura di qualità. È un controllo statistico descrittivo, non una valutazione clinica; rivedi anche sonno, malessere e carico percepito prima di decidere.`,
+      reason_codes:['PERSISTENT_MULTI_METRIC_RECOVERY_DEVIATION','PERSONAL_DISTRIBUTION_OUTLIER','HUMAN_REVIEW_REQUIRED'],evidence:[planEvidence,loadEvidence,recoveryEvidence],change:{before,after},alternatives:baseAlternatives,validUntil:validity}));
   } else if (executionReviews.filter(item=>item.date>=shift(date,-28)&&['TEMPO','LACTATE_THRESHOLD','VO2MAX','SPEED'].includes((item.garminLabel??'').toUpperCase())&&(item.plannedKind==='easy'||item.plannedKind==='long')).length>=2 && future.some(w=>w.kind==='quality')) {
     const affected=executionReviews.filter(item=>item.date>=shift(date,-28)&&['TEMPO','LACTATE_THRESHOLD','VO2MAX','SPEED'].includes((item.garminLabel??'').toUpperCase())&&(item.plannedKind==='easy'||item.plannedKind==='long'));
     const before=future.find(w=>w.kind==='quality')!;
@@ -197,11 +256,15 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
   } else if (missed.length >= rules.reviewAfterVerifiedMisses && future.some(w => w.kind === 'quality')) {
     const before = future.find(w => w.kind === 'quality')!;
     const after: PlannedWorkout = { ...before, title: `${before.title} · versione facile proposta`, kind: 'easy', intensity: 'unspecified' };
-    proposals.push(proposal({ id: `${COACHING_RULESET_VERSION}:modify:${before.id}:${before.date}`, decision: 'modify', severity: 'caution', title: 'Rivedere una seduta futura',
-      explanation: `${missed.length} sedute pianificate non risultano associate ad attività in giornate con copertura verificata. Come revisione prudenziale del calendario (non come valutazione di fatica), valuta di convertire la seduta di qualità pianificata in facile. L'intensità non è dedotta dal piano. Non recuperare automaticamente le sedute mancanti.`, reason_codes: ['REPEATED_VERIFIED_PLAN_DEVIATION', 'NO_AUTOMATIC_CATCH_UP'], evidence: [planEvidence, loadEvidence, recoveryEvidence, performanceEvidence], change: { before, after }, alternatives: baseAlternatives, validUntil: validity }));
+    const returnAfterBreak=missed.length>=3;
+    proposals.push(proposal({ id: `${COACHING_RULESET_VERSION}:modify:${before.id}:${before.date}`, decision: 'modify', severity: 'caution', title: returnAfterBreak?'Ripresa prudente dopo un’interruzione':'Rivedere una seduta futura',
+      explanation: `${skippedExplicit.length} sedute risultano segnate come saltate e ${missed.length-skippedExplicit.length} non hanno un’attività in giorni con copertura verificata. Proposta: convertire una sola seduta futura di qualità in facile${returnAfterBreak?' come rientro graduale dopo più sedute senza allenamento':''}. Non recuperare né accumulare il volume perso; la modifica richiede approvazione.`, reason_codes: [returnAfterBreak?'RETURN_AFTER_VERIFIED_BREAK':'REPEATED_VERIFIED_PLAN_DEVIATION', 'NO_AUTOMATIC_CATCH_UP'], evidence: [planEvidence, loadEvidence, recoveryEvidence, performanceEvidence], change: { before, after }, alternatives: baseAlternatives, validUntil: validity }));
+  } else if (missed.length > 0 && future.some(w => w.kind === 'quality')) {
+    proposals.push(proposal({ id: `${COACHING_RULESET_VERSION}:maintain:single-deviation:${input.cycle.id}:${date}`, decision: 'maintain', severity: 'info', title: 'Una seduta non svolta: mantieni il calendario',
+      explanation: 'La seduta è stata segnata come saltata oppure manca un’attività in una giornata con copertura completa. Una singola assenza non viene recuperata né usata per cambiare il piano: prosegui con la prossima seduta prevista.', reason_codes: ['SINGLE_VERIFIED_DEVIATION', 'NO_AUTOMATIC_CATCH_UP'], evidence: [planEvidence, loadEvidence], change: null, alternatives: ['Mantieni la prossima seduta prevista.', 'Se l’assenza dipende da indisponibilità o da una condizione persistente, aggiorna i vincoli e richiedi una nuova revisione.'], validUntil: validity }));
   } else if (missed.length > 0) {
     proposals.push(proposal({ id: `${COACHING_RULESET_VERSION}:abstain:verified-deviation`, decision: 'abstain', severity: 'info', title: 'Scostamento verificato: nessun recupero automatico',
-      explanation: `Sono state verificate ${missed.length} sedute pianificate senza attività associata, ma non c’è una seduta intensa eleggibile nell’orizzonte. Il motore non accumula né riprogramma sedute in automatico.`, reason_codes: ['VERIFIED_DEVIATION_NO_ELIGIBLE_TARGET', 'NO_AUTOMATIC_CATCH_UP'], evidence: [planEvidence, loadEvidence], change: null, alternatives: baseAlternatives, validUntil: validity }));
+      explanation: `Sono state rilevate ${missed.length} sedute saltate o senza attività in giorni coperti, ma non c’è una seduta intensa eleggibile nell’orizzonte. Il Coach non accumula né riprogramma sedute in automatico.`, reason_codes: ['VERIFIED_DEVIATION_NO_ELIGIBLE_TARGET', 'NO_AUTOMATIC_CATCH_UP'], evidence: [planEvidence, loadEvidence], change: null, alternatives: baseAlternatives, validUntil: validity }));
   } else {
     proposals.push(proposal({ id: `${COACHING_RULESET_VERSION}:maintain:${input.cycle.id}:${date}`, decision: 'maintain', severity: 'info', title: 'Nessuna modifica consigliata',
       explanation: 'Le sedute passate valutabili risultano associate esplicitamente ad attività e la copertura è completa. Mantieni il piano corrente; il contesto recovery non viene interpretato come diagnosi.', reason_codes: ['PLAN_ADHERENCE_OBSERVED', 'NO_CHANGE_REQUIRED'], evidence: [planEvidence, loadEvidence, recoveryEvidence, performanceEvidence], change: null, alternatives: ['Continuare il monitoraggio alla prossima sincronizzazione.'], validUntil: validity }));
@@ -212,7 +275,7 @@ export function assessTraining(input: CoachingInput): TrainingAssessment {
   return { algorithmVersion: COACHING_RULESET_VERSION, referenceDate: date, status,
     rulesApplied: rules,
     situation: proposals[0].explanation,
-    sessions: { eligible: past.length, completed: matched.length, missedVerified: missed.length, uncertain },
+    sessions: { eligible: past.length, completed: matched.length, missedVerified: missed.length, skippedExplicit: skippedExplicit.length, uncertain },
     runningLoad: load,
     performance: { status: perfStatus, changePercent: perf?.change ?? null, recentSamples: perf?.recent ?? 0, priorSamples: perf?.previous ?? 0 },
     recovery: recoverySignals, executionReviews, proposals, limitations: [

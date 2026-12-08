@@ -91,6 +91,21 @@ export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links
       reason: verified ? undefined : evidence.reason,
     };
   });
+  const recoveryField = {sleep:'sleep_h',hrv:'hrv',body_battery:'bb_charged',stress:'stress',daily_summary:'resting_hr'} as const;
+  const recoverySources = new Set(Object.keys(recoveryField));
+  const recoveryCoverage: CoverageEvidence[] = archive.coverage.filter(row => recoverySources.has(row.source)).map(row => {
+    const metric = recoveryField[row.source as keyof typeof recoveryField];
+    const value = archive.daily.find(item => item.date === row.date)?.[metric];
+    const verified = archive.metadata!.reliability_version === 1 && archive.metadata!.anomalies.daily === 0 &&
+      row.attempt_state === 'success_with_data' && row.evidence === 'success_with_data' &&
+      row.succeeded_at !== null && (row.item_count ?? 0) > 0 && typeof value === 'number' && Number.isFinite(value);
+    return {
+      date: row.date,
+      status: verified ? 'available' as const : row.attempt_state === 'failed' ? 'partial' as const : 'unknown' as const,
+      source: row.source,
+      reason: verified ? undefined : 'La fonte o la misura Recovery non è verificata per questa giornata.',
+    };
+  });
   const activeGoals=goals.filter(goal=>goal.cycle_id===cycle.id&&goal.status==='active');
   const goalRow=activeGoals.find(goal=>goal.metric==='race_time')??activeGoals.find(goal=>goal.metric==='distance')??activeGoals.find(goal=>goal.metric==='sessions');
   const input: CoachingInput = {
@@ -101,7 +116,7 @@ export function adaptPlanningToCoaching(cycle: Cycle, sessions: Session[], links
       provenance:`Obiettivo atleta · RPC Planning V4.6 · ${goalRow.scope}${goalRow.event_name?` · ${goalRow.event_name}`:''}`,
     } : null,
     cycle: { id: cycle.id, start: cycle.start_date, end: cycle.end_date, provenance: 'Planning persistente RPC V1' },
-    workouts, activities, daily: archive.daily, coverage, referenceDate,
+    workouts, activities, daily: archive.daily, coverage, recoveryCoverage, referenceDate,
     activityArchiveAnomalies: archive.metadata.anomalies.activities > 0,
   };
   const assessment = assessTraining(input);

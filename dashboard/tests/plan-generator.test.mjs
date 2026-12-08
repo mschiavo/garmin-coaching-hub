@@ -63,16 +63,23 @@ test('limits a planned single session against recent observed distance and fails
 
 test('supports race goal and intermediate races while flagging taper for review without inventing a formula or paces',()=>{
   const config={...baseConfig(3),goal:'10k',startDate:'2026-01-05',mainRace:{id:'main',name:'Goal race',date:'2026-04-05',distance:'10k',priority:'primary',targetTimeSeconds:3000},races:[{id:'prep',name:'Tune-up',date:'2026-02-20',distance:'5k',priority:'test',targetTimeSeconds:null}]};
-  const plan=generatePlan(config,evidence({observedPerformance:{distanceM:10000,durationS:3100,source:'verified same-distance activity'}}),'2026-01-01');
+  const plan=generatePlan(config,evidence({observedPerformance:{distanceM:10000,durationS:3100,source:'verified same-distance activity'},continuity:'established',recentRunFrequencyPerWeek:3,recentLongRunDays:5,recentLongRunVolumeShare:0.45,completeWeekCount:10}),'2026-01-01');
   assert.equal(plan.status,'ready');
   assert.match(plan.goalAssessment,/più ambizioso/);
-  assert.ok(plan.weeks.some(w=>w.phase.startsWith('Taper')));
-  const taperWeeks=plan.weeks.filter(w=>w.phase.startsWith('Taper'));
-  assert.ok(taperWeeks.every(w=>w.targetDistanceM!==null&&/nessuna riduzione standard/.test(w.note)), 'the draft does not claim an unsupported taper percentage');
-  assert.ok(plan.warnings.some(w=>/taper richiede revisione/.test(w)));
+  const taperWeeks=plan.weeks.filter(w=>w.phase.includes('taper personalizzato'));
+  assert.equal(taperWeeks.length,2);
+  assert.ok(taperWeeks.every(w=>w.targetDistanceM!==null&&/60% della baseline personale/.test(w.note)));
+  assert.equal(taperWeeks.flatMap(w=>w.workouts).filter(w=>w.type==='race').length,1);
+  assert.ok(plan.weeks.some(w=>w.phase==='Sviluppo ancorato allo storico'));
+  assert.ok(plan.weeks.some(w=>w.phase==='Preparazione specifica'));
   assert.ok(plan.weeks.flatMap(w=>w.workouts).some(w=>w.type==='race'&&w.title==='Test gara'));
   assert.ok(plan.weeks.flatMap(w=>w.workouts).every(w=>!w.intensity.match(/min\/km|bpm|zone [0-9]/i)));
   assert.ok(plan.weeks.flatMap(w=>w.workouts).some(w=>w.type==='race'&&w.distanceM===10000));
+  const recovery=plan.weeks.at(-1);
+  assert.equal(recovery.phase,'Recupero post-gara · rivalutazione atleta');
+  assert.equal(recovery.targetSessions,0);
+  assert.ok(recovery.workouts.every(workout=>workout.type==='rest'&&/dopo la gara/.test(workout.purpose)));
+  assert.ok(recovery.start>config.mainRace.date&&plan.endDate===recovery.end);
 });
 
 test('does not extrapolate performance from a different event distance',()=>{
@@ -86,6 +93,7 @@ test('rejects incoherent availability, race chronology, and duplicate event date
   assert.ok(validatePreparation(days).some(x=>x.code==='SESSIONS_EXCEED_DAYS'));
   const before={...baseConfig(3),goal:'5k',mainRace:{id:'main',name:'Race',date:'2026-01-04',distance:'5k',priority:'primary',targetTimeSeconds:null}};
   assert.ok(validatePreparation(before).some(x=>x.code==='RACE_BEFORE_START'));
+  assert.equal(generatePlan({...before,mainRace:{...before.mainRace,date:'not-a-date'}},evidence(),'2026-01-01').status,'invalid');
   const duplicate={...baseConfig(3),goal:'5k',mainRace:{id:'main',name:'Race',date:'2026-02-01',distance:'5k',priority:'primary',targetTimeSeconds:null},races:[{id:'test',name:'Other',date:'2026-02-01',distance:'5k',priority:'test',targetTimeSeconds:null}]};
   assert.ok(validatePreparation(duplicate).some(x=>x.code==='RACE_DATE_DUPLICATE'));
   const mismatch={...before,mainRace:{...before.mainRace,date:'2026-02-01',distance:'10k'}};
@@ -109,17 +117,17 @@ test('keeps target pace absent when comparable evidence is unavailable',()=>{
   assert.ok(plan.weeks.flatMap(w=>w.workouts).filter(w=>!['race','rest'].includes(w.type)).every(w=>/Facile.*ritmo o zona non prescritti/.test(w.intensity)));
 });
 
-test('only schedules quality by reusing a complete recent structured Garmin template at or below observed cadence',()=>{
+test('only schedules structured quality from a stable, established profile at or below observed cadence',()=>{
   const config={...baseConfig(3),goal:'half_marathon',mainRace:{id:'main',name:'Race',date:'2026-04-05',distance:'half_marathon',priority:'primary',targetTimeSeconds:null}};
   const template={sourceActivityDate:'2025-12-01',distanceM:5000,durationS:1800,label:'TEMPO',blocks:[
     {type:'warmup',distanceM:1000,durationS:420},{type:'active',distanceM:1000,durationS:330},
     {type:'recovery',distanceM:250,durationS:150},{type:'active',distanceM:1000,durationS:330},
     {type:'cooldown',distanceM:1750,durationS:570},
   ]};
-  const plan=generatePlan(config,evidence({qualityTemplate:template,qualitySessionsInWindow:2}),'2026-01-01');
+  const plan=generatePlan(config,evidence({qualityTemplate:template,qualitySessionsInWindow:2,qualityExposureCountInWindow:2,continuity:'established',recentRunFrequencyPerWeek:3,weeklyVolumeRangeM:{min:20000,max:28000},recentLongRunDays:5}),'2026-01-01');
   assert.equal(plan.status,'ready');
   const weeks=plan.weeks.filter(week=>week.workouts.some(workout=>workout.type==='quality'));
-  assert.deepEqual(weeks.map(week=>week.number),[4,8]);
+  assert.deepEqual(weeks.map(week=>week.number),[4,8,12]);
   const quality=weeks.flatMap(week=>week.workouts).find(workout=>workout.type==='quality');
   assert.deepEqual(quality.structuredBlocks,template.blocks);
   assert.equal(quality.distanceM,template.distanceM);
@@ -132,21 +140,27 @@ test('does not create quality from a Garmin label without a recent ordered worko
   const plan=generatePlan(baseConfig(3),evidence({qualityTemplate:null,qualitySessionsInWindow:0}),'2026-01-01');
   assert.equal(plan.status,'ready');
   assert.equal(plan.weeks.flatMap(week=>week.workouts).some(workout=>workout.type==='quality'),false);
-  assert.ok(plan.warnings.some(warning=>/non vengono inventati intervalli/.test(warning)));
+  assert.ok(plan.warnings.some(warning=>/Seduta strutturata esclusa/.test(warning)));
 });
 
-test('uses repeated verified effort labels only for a conservative qualitative progression, never invented intervals',()=>{
-  const plan=generatePlan(baseConfig(3),evidence({qualityTemplate:null,qualitySessionsInWindow:0,qualityExposureCountInWindow:4}),'2026-01-01');
+test('generates a low-dose structured talk-test session from stable established history without inventing pace',()=>{
+  const plan=generatePlan(baseConfig(3),evidence({qualityTemplate:null,qualitySessionsInWindow:0,qualityExposureCountInWindow:4,continuity:'established',recentRunFrequencyPerWeek:3,weeklyVolumeRangeM:{min:20000,max:28000},recentLongestRunDays:5}),'2026-01-01');
   const quality=plan.weeks.flatMap(week=>week.workouts).filter(workout=>workout.type==='quality');
   assert.equal(quality.length,6);
-  assert.ok(quality.every(workout=>workout.source==='derived'&&workout.structuredBlocks===undefined));
-  assert.ok(quality.every(workout=>/frasi brevi/.test(workout.main)&&/ritmo e zone non prescritti/.test(workout.intensity)));
+  assert.ok(quality.every(workout=>workout.source==='derived'&&workout.structuredBlocks?.length===5));
+  assert.ok(quality.every(workout=>/frasi brevi/.test(workout.intensity)&&/talk test/.test(workout.main)));
   assert.ok(quality.every(workout=>workout.durationMinutes===null));
-  assert.ok(plan.warnings.some(warning=>/non rivelano la struttura originale/.test(warning)));
-  const noRecovery=generatePlan(baseConfig(3),evidence({qualityTemplate:null,qualitySessionsInWindow:0,qualityExposureCountInWindow:4,recoveryCoverage:'partial'}),'2026-01-01');
-  assert.equal(noRecovery.weeks.flatMap(week=>week.workouts).some(workout=>workout.type==='quality'),false);
-  const twoSessions=generatePlan(baseConfig(2),evidence({qualityTemplate:null,qualitySessionsInWindow:0,qualityExposureCountInWindow:4}),'2026-01-01');
+  assert.ok(plan.warnings.some(warning=>/nessun ritmo o soglia è dedotto/.test(warning)));
+  const unknownRecovery=generatePlan(baseConfig(3),evidence({qualityTemplate:null,qualitySessionsInWindow:0,qualityExposureCountInWindow:4,continuity:'established',recentRunFrequencyPerWeek:3,weeklyVolumeRangeM:{min:20000,max:28000},recentLongestRunDays:5,recoveryCoverage:'unknown'}),'2026-01-01');
+  assert.ok(unknownRecovery.weeks.flatMap(week=>week.workouts).some(workout=>workout.type==='quality'));
+  assert.ok(unknownRecovery.warnings.some(warning=>/Recovery senza copertura verificabile/.test(warning)));
+  const partialRecovery=generatePlan(baseConfig(3),evidence({qualityTemplate:null,qualitySessionsInWindow:0,qualityExposureCountInWindow:4,continuity:'established',recentRunFrequencyPerWeek:3,weeklyVolumeRangeM:{min:20000,max:28000},recentLongestRunDays:5,recoveryCoverage:'partial'}),'2026-01-01');
+  assert.equal(partialRecovery.weeks.flatMap(week=>week.workouts).some(workout=>workout.type==='quality'),false);
+  const twoSessions=generatePlan(baseConfig(2),evidence({qualityTemplate:null,qualitySessionsInWindow:0,qualityExposureCountInWindow:4,continuity:'established',recentRunFrequencyPerWeek:3,weeklyVolumeRangeM:{min:20000,max:28000},recentLongestRunDays:5}),'2026-01-01');
   assert.equal(twoSessions.weeks.flatMap(week=>week.workouts).some(workout=>workout.type==='quality'),false);
+  const returning=generatePlan(baseConfig(3),evidence({qualityTemplate:null,qualityExposureCountInWindow:4,continuity:'returning_after_inactivity',recentRunFrequencyPerWeek:0,weeklyVolumeRangeM:{min:0,max:24000},recentLongestRunDays:45}),'2026-01-01');
+  assert.equal(returning.weeks.flatMap(week=>week.workouts).some(workout=>workout.type==='quality'),false);
+  assert.ok(returning.warnings.some(warning=>/interruzione/.test(warning)));
 });
 
 test('race plausibility uses only Garmin activities explicitly classified as races',()=>{

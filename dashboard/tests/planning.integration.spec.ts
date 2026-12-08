@@ -2,13 +2,29 @@ import {test, expect, type Page} from '@playwright/test';
 
 const email = process.env.GCH_E2E_ALLOWED_EMAIL;
 const password = process.env.GCH_E2E_ALLOWED_PASSWORD;
-if (!email || !password) throw new Error('Missing synthetic local Auth account');
+const linkedActivityId = process.env.GCH_E2E_LINK_ACTIVITY_ID;
+if (!email || !password || !linkedActivityId || !/^[1-9][0-9]{0,18}$/.test(linkedActivityId)) throw new Error('Missing synthetic local Auth fixture');
 
 function localDay(offset: number) {
   const parts = new Intl.DateTimeFormat('en-CA', {timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit'}).formatToParts(new Date());
   const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
   const date = new Date(`${values.year}-${values.month}-${values.day}T12:00:00Z`);
   date.setUTCDate(date.getUTCDate() + offset);
+  return date.toISOString().slice(0, 10);
+}
+
+function isoWeekBucketCount(start: string, end: string) {
+  const monday = (iso: string) => {
+    const date = new Date(`${iso}T00:00:00.000Z`);
+    date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
+    return date.getTime();
+  };
+  return Math.round((monday(end) - monday(start)) / 604800000) + 1;
+}
+
+function isoWeekStart(iso: string) {
+  const date = new Date(`${iso}T00:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
   return date.toISOString().slice(0, 10);
 }
 
@@ -39,7 +55,7 @@ async function signIn(page: Page) {
 }
 
 test('authenticated Planning creates, reloads, links Garmin activity and applies a traceable coach proposal', async ({page}) => {
-  const start = localDay(-7); const end = localDay(7); const id = Date.now().toString(36);
+  const start = isoWeekStart(localDay(-10)); const end = localDay(7); const id = Date.now().toString(36);
   const cycleName = `E2E ciclo ${id}`;
   await signIn(page);
   const status = page.getByRole('region', {name: 'Planning persistente'}).getByRole('status');
@@ -51,9 +67,9 @@ test('authenticated Planning creates, reloads, links Garmin activity and applies
   await page.getByLabel('Ciclo Planning').selectOption({label: `${cycleName} · ${start} — ${end}`});
 
   const planned = [
-    {offset: -7, type: 'easy', title: `Seduta scoperta A ${id}`},
-    {offset: -4, type: 'easy', title: `Seduta scoperta B ${id}`},
-    {offset: -1, type: 'easy', title: `Seduta associata ${id}`},
+    {offset: -10, type: 'easy', title: `Seduta scoperta A ${id}`},
+    {offset: -9, type: 'easy', title: `Seduta scoperta B ${id}`},
+    {offset: -8, type: 'easy', title: `Seduta associata ${id}`},
     {offset: 2, type: 'quality', title: `Qualità futura ${id}`},
   ];
   for (const session of planned) {
@@ -65,23 +81,31 @@ test('authenticated Planning creates, reloads, links Garmin activity and applies
   }
   await expect(page.getByText(`Seduta associata ${id}`, {exact: false})).toBeVisible();
   await page.locator('.planning-live__sessions article').filter({hasText: `Seduta associata ${id}`}).locator('input[type="radio"]').check();
-  await page.getByLabel('Attività Garmin da associare').selectOption('9010000000000001');
+  await page.getByLabel('Attività Garmin da associare').selectOption(linkedActivityId!);
   page.once('dialog', dialog => dialog.accept());
   await page.getByRole('button', {name: 'Conferma collegamento'}).click();
   await expect(status).toContainText('Attività collegata manualmente');
-  await expect(page.getByText('Attività 9010000000000001')).toBeVisible();
+  await expect(page.getByText(`Attività ${linkedActivityId}`)).toBeVisible();
 
   await page.reload();
   await expect(page.getByLabel('Email')).toHaveCount(0);
   await openPlanning(page);
   await page.getByLabel('Ciclo Planning').selectOption({label: `${cycleName} · ${start} — ${end}`});
   await expect(page.getByText(`Qualità futura ${id}`, {exact: false})).toBeVisible();
-  await expect(page.getByText('Attività 9010000000000001')).toBeVisible();
+  await expect(page.getByText(`Attività ${linkedActivityId}`)).toBeVisible();
   await page.getByRole('button', {name: 'Analizza'}).click();
   await expect(page.getByText(/2 non associate con copertura verificata · 0 non valutabili/)).toBeVisible();
   await expect(page.getByRole('button', {name: 'Approva modifica'})).toBeEnabled();
   const coach = await openCoach(page);
   await coach.getByLabel('Ciclo Coach').selectOption({label: `${cycleName} · ${start} — ${end}`});
+  const proposalEvidence = coach.getByText('Dettagli delle evidenze', {exact: true});
+  await expect(proposalEvidence).toBeVisible();
+  const proposalEvidenceContent = coach.getByText(/PLAN_VS_ACTUAL/);
+  await expect(proposalEvidenceContent).toBeHidden();
+  await proposalEvidence.click();
+  await expect(proposalEvidenceContent).toBeVisible();
+  await proposalEvidence.click();
+  await expect(proposalEvidenceContent).toBeHidden();
   await coach.getByText('Analisi, carico, Recovery e calendario · evidenze e limiti').click();
   await expect(coach.getByRole('heading', {name: 'Settimana ISO', exact: true})).toBeVisible();
   await expect(coach.getByText(`Qualità futura ${id}`, {exact: true}).first()).toBeVisible();
@@ -90,12 +114,16 @@ test('authenticated Planning creates, reloads, links Garmin activity and applies
   await expect(coach.getByRole('button', {name: 'Rifiuta proposta'})).toBeDisabled();
   await coach.getByRole('button', {name: 'Oggi', exact: true}).click();
   await expect(coach.getByRole('button', {name: 'Approva modifica'})).toBeEnabled();
+  const insightsSummary = coach.getByText('Analisi, carico, Recovery e calendario · evidenze e limiti');
+  await insightsSummary.click();
+  await expect(coach.getByRole('heading', {name: 'Settimana ISO', exact: true})).toHaveCount(0);
   await page.screenshot({path: 'test-results/coach-center-desktop.png', fullPage: true});
   const viewport = page.viewportSize()!;
   await page.setViewportSize({width: 390, height: 844});
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   await page.screenshot({path: 'test-results/coach-center-mobile.png', fullPage: true});
   await page.setViewportSize(viewport);
+  await insightsSummary.click();
   page.once('dialog', dialog => dialog.accept());
   await coach.getByRole('button', {name: 'Approva modifica'}).click();
   await expect(coach.getByText('Proposta approvata, applicata e registrata.', {exact: true})).toBeVisible();
@@ -156,11 +184,18 @@ test('authenticated Coach generates, previews, persists, approves and reloads a 
   }
   const configure=wizard.getByRole('button',{name:'Crea o modifica il programma'});
   if(await configure.count()) await configure.click();
+  const start=localDay(0);
   const race=localDay(83);
+  const recoveryEnd=new Date(`${race}T00:00:00.000Z`);
+  recoveryEnd.setUTCDate(recoveryEnd.getUTCDate()+7);
+  recoveryEnd.setUTCDate(recoveryEnd.getUTCDate()+((7-recoveryEnd.getUTCDay())%7));
+  const cycleEnd=recoveryEnd.toISOString().slice(0,10);
+  const weekCount=isoWeekBucketCount(start,race)+1;
+  const expectedSessionCount=Math.round((Date.parse(`${cycleEnd}T00:00:00.000Z`)-Date.parse(`${start}T00:00:00.000Z`))/86400000)+1;
   const name=`E2E Mezza sintetica ${Date.now()}`;
   await wizard.getByLabel('Nome preparazione').fill(name);
   await wizard.getByRole('combobox',{name:'Obiettivo'}).selectOption('half_marathon');
-  await wizard.getByLabel('Inizio preparazione').fill(localDay(0));
+  await wizard.getByLabel('Inizio preparazione').fill(start);
   await wizard.getByLabel('Data gara principale').fill(race);
   await wizard.getByRole('textbox',{name:'Nome gara',exact:true}).fill('Mezza E2E');
   await wizard.getByLabel('Tempo obiettivo').fill('2:00:00');
@@ -171,7 +206,7 @@ test('authenticated Coach generates, previews, persists, approves and reloads a 
   await wizard.getByLabel('Fine indisponibilità').fill(localDay(3));
   await wizard.getByRole('button',{name:'Aggiungi periodo'}).click();
   await wizard.getByRole('button',{name:'Analizza e genera anteprima'}).click();
-  await expect(wizard.getByRole('heading',{name:/Anteprima · 12 settimane/})).toBeVisible();
+  await expect(wizard.getByRole('heading',{name:new RegExp(`Anteprima · ${weekCount} settimane`)})).toBeVisible();
   await expect(wizard.getByText('Copertura Recovery incompleta',{exact:false})).toBeVisible();
   await wizard.locator('.v46-builder__preview details').first().locator('summary').click();
   await expect(wizard.getByText(/Indisponibilità programmata/).first()).toBeVisible();
@@ -193,7 +228,7 @@ test('authenticated Coach generates, previews, persists, approves and reloads a 
   await coach.getByRole('button',{name:'Apri Planning'}).click();
   const planning=page.getByRole('region',{name:'Planning persistente'});
   await expect(planning.getByLabel('Ciclo Planning')).toContainText(name);
-  await expect(planning.getByText('84 sedute nel ciclo selezionato · revisioni server')).toBeVisible();
+  await expect(planning.getByText(`${expectedSessionCount} sedute nel ciclo selezionato · revisioni server`)).toBeVisible();
   await page.reload();
   await expect(page.getByLabel('Email')).toHaveCount(0);
   const reloadedCoach=await openCoach(page);

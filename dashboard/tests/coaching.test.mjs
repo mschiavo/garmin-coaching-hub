@@ -36,7 +36,7 @@ test('Coach evidence records the two actual Efficiency windows and marks a cover
 test('maintains a fully evaluated plan using explicit activity links and complete day coverage', () => {
   const result = assessTraining({ ...base, activities: [activity('a1', '2026-11-23', 'easy-1'), activity('a2', '2026-11-25', 'quality-1')] });
   assert.equal(result.proposals[0].decision, 'maintain');
-  assert.deepEqual(result.sessions, { eligible: 2, completed: 2, missedVerified: 0, uncertain: 0 });
+  assert.deepEqual(result.sessions, { eligible: 2, completed: 2, missedVerified: 0, skippedExplicit: 0, uncertain: 0 });
   assert.equal(result.proposals[0].reason_codes.includes('PLAN_ADHERENCE_OBSERVED'), true);
 });
 
@@ -88,6 +88,32 @@ test('abstains when a planned date has partial coverage rather than calling it m
   assert.equal(result.sessions.missedVerified, 1);
   assert.equal(result.sessions.uncertain, 1);
   assert.ok(result.proposals[0].reason_codes.includes('ACTIVITY_COVERAGE_INCOMPLETE'));
+});
+
+test('one explicitly skipped session keeps the next workout in place and never creates catch-up volume',()=>{
+  const sessions=[{...workouts[0],status:'skipped'},workouts[1],workouts[2]];
+  const result=assessTraining({...base,workouts:sessions,coverage:[],activities:[activity('done','2026-11-25','quality-1')]});
+  assert.equal(result.sessions.skippedExplicit,1);
+  assert.equal(result.proposals[0].decision,'maintain');
+  assert.equal(result.proposals[0].change,null);
+  assert.ok(result.proposals[0].reason_codes.includes('NO_AUTOMATIC_CATCH_UP'));
+});
+
+test('repeated explicit skips produce one approved-only easy-return proposal without moving or duplicating sessions',()=>{
+  const sessions=[
+    {...workouts[0],id:'skip-a',date:'2026-11-18',status:'skipped'},
+    {...workouts[0],id:'skip-b',date:'2026-11-20',status:'skipped'},
+    {...workouts[0],id:'skip-c',date:'2026-11-23',status:'skipped'},
+    workouts[2],
+  ];
+  const result=assessTraining({...base,workouts:sessions,coverage:[]});
+  assert.equal(result.proposals[0].decision,'modify');
+  assert.equal(result.proposals[0].change.before.id,'future-quality');
+  assert.equal(result.proposals[0].change.after.kind,'easy');
+  assert.equal(result.proposals[0].change.after.date,result.proposals[0].change.before.date);
+  assert.ok(result.proposals[0].reason_codes.includes('RETURN_AFTER_VERIFIED_BREAK'));
+  assert.ok(result.proposals[0].reason_codes.includes('NO_AUTOMATIC_CATCH_UP'));
+  assert.equal(result.sessions.skippedExplicit,3);
 });
 
 test('does not infer a plan association from matching dates alone', () => {
@@ -186,6 +212,29 @@ test('a user-supplied race within the proposal horizon blocks unmodeled taper ch
   assert.equal(result.proposals[0].decision, 'abstain');
   assert.equal(result.proposals[0].change, null);
   assert.ok(result.proposals[0].reason_codes.includes('EVENT_CONTEXT_UNMODELED'));
+});
+
+test('persistent multi-metric Recovery deviation proposes one easy conversion only with complete personal baseline',()=>{
+  const sources=['hrv','sleep','body_battery','stress','daily_summary'];
+  const daily=[];const recoveryCoverage=[];
+  for(let offset=-33;offset<=-1;offset++){
+    const date=shift(referenceDate,offset);const index=offset+33;const recentIndex=offset+5;
+    const row={date,hrv:50+(index%6),sleep_h:7+(index%5)*0.2,bb_charged:70+(index%6)*3,resting_hr:52+(index%5),stress:20+(index%6)*2};
+    if(recentIndex>=0&&recentIndex<5&&recentIndex%2===0){row.hrv=30;row.sleep_h=4;row.bb_charged=20;}
+    daily.push(row);
+    for(const source of sources)recoveryCoverage.push({date,source,status:'available'});
+  }
+  const result=assessTraining({...base,daily,recoveryCoverage});
+  const proposal=result.proposals[0];
+  assert.equal(proposal.decision,'modify');
+  assert.match(proposal.id,/^gch-coach-recovery\/0\.1\.0:modify:/);
+  assert.equal(proposal.change.before.id,'future-quality');
+  assert.equal(proposal.change.after.kind,'easy');
+  assert.ok(proposal.reason_codes.includes('PERSISTENT_MULTI_METRIC_RECOVERY_DEVIATION'));
+  assert.match(proposal.explanation,/non una valutazione clinica/);
+  const incomplete=recoveryCoverage.filter(row=>!(row.source==='hrv'&&row.date>=shift(referenceDate,-33)&&row.date<=shift(referenceDate,-19)));
+  const refused=assessTraining({...base,coverage:[],daily,recoveryCoverage:incomplete});
+  assert.ok(!refused.proposals[0].reason_codes.includes('PERSISTENT_MULTI_METRIC_RECOVERY_DEVIATION'));
 });
 
 test('unusual volume and discordant recovery readings remain contextual, never a hidden physiological rule', () => {

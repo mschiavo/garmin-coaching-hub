@@ -5,7 +5,7 @@ test('Coach Center mostra proposta deterministica e persiste solo il rifiuto esp
   await page.getByText('Analisi, carico, Recovery e calendario · evidenze e limiti').click();
   const proposal = page.getByRole('heading', {name: 'Valutazione e proposta del giorno'}).locator('xpath=../../..');
   await expect(proposal).toContainText('Rivedere una seduta futura');
-  await expect(proposal).toContainText('2 sedute pianificate non risultano associate');
+  await expect(proposal).toContainText('2 non hanno un’attività in giorni con copertura verificata');
   await expect(proposal).toContainText('Qualità');
   await expect(proposal).toContainText('gch-coach-rules/0.1.0');
   await expect(page.getByRole('heading', {name: 'Analisi coach'})).toHaveCount(0);

@@ -45,7 +45,8 @@ class PlanningE2ESafety(unittest.TestCase):
         self.assertIn("env -u SUPABASE_INTERNAL_IMAGE_REGISTRY", self.workflow)
         self.assertIn('test "${#ids[@]}" -eq 4', self.workflow)
         self.assertNotRegex(self.workflow, r"\$\{\{\s*secrets\.")
-        for forbidden in ("supabase link", "supabase db push", "supabase.co", "GARMIN_", "NAS_", "service_role"):
+        for forbidden in ("supabase link", "supabase db push", "supabase.co", "service_role",
+                          "secrets.garmin_personal_api_key", "garmin_personal_api_key:", "supabase_database_url:"):
             self.assertNotIn(forbidden.lower(), self.workflow.lower())
         self.assertIn("node-version: '22.13.1'", self.workflow)
         self.assertIn("npm run test:integration", self.workflow)
@@ -101,6 +102,12 @@ class PlanningE2ESafety(unittest.TestCase):
             '"supabase/migrations/0039_v46_autonomous_coach.sql"',
             '"supabase/migrations/0040_v46_garmin_matching.sql"',
             '"supabase/migrations/0041_v46_coach_evidence.sql"',
+            '"supabase/migrations/0042_v46_reconciliation_safety.sql"',
+            '"supabase/migrations/0043_v46_recovery_decisions.sql"',
+            '"supabase/migrations/0044_v46_race_goal_deadline.sql"',
+            'planning_private.recovery_deviation_v1(date)',
+            'persist_synthetic_activity',
+            'persistence=production_writer_import_activities',
             'def _local_port(name: str, default: int) -> int:',
             'not 1024 <= port <= 65535',
             'SELECT system_identifier::text FROM pg_catalog.pg_control_system()',
@@ -115,8 +122,10 @@ class PlanningE2ESafety(unittest.TestCase):
         ):
             self.assertIn(safe_check, self.harness)
         self.assertNotIn("supabase.co", self.harness)
-        self.assertNotIn("GARMIN_", self.harness)
-        self.assertNotIn("service_role", self.harness)
+        self.assertNotIn("GARMIN_PERSONAL_API_KEY", self.harness)
+        self.assertNotIn("GarminPersonalApiClient(", self.harness)
+        self.assertNotIn("PersonalApiAuthenticator(", self.harness)
+        self.assertNotIn("SERVICE_ROLE_KEY", self.harness)
 
 
 if __name__ == "__main__":

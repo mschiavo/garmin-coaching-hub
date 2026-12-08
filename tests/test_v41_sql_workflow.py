@@ -25,7 +25,7 @@ class WorkflowSafety(unittest.TestCase):
         paths = re.search(r"(?m)^    paths:[ \t]*\r?\n((?:      - [^\r\n]+\r?\n)+)", push.group(1))
         self.assertIsNotNone(branches)
         self.assertIsNotNone(paths)
-        self.assertEqual(re.findall(r"(?m)^      - (.+)$", branches.group(1)), ["feature/v4-visual-foundation"])
+        self.assertEqual(re.findall(r"(?m)^      - (.+)$", branches.group(1)), ["feature/v4-visual-foundation", "feature/v4-6-autonomous-coach"])
         expected_paths = {
             ".github/workflows/v41-planning-sql-gate.yml",
             "supabase/bootstrap.sql",
@@ -35,6 +35,9 @@ class WorkflowSafety(unittest.TestCase):
             "supabase/migrations/0036_v41_planning.sql",
             "supabase/migrations/0037_v41_planning_rpc.sql",
             "supabase/migrations/0038_v42_coach_persistence.sql",
+            "supabase/migrations/0042_v46_reconciliation_safety.sql",
+            "supabase/migrations/0043_v46_recovery_decisions.sql",
+            "supabase/migrations/0044_v46_race_goal_deadline.sql",
             "tests/sql/auth_stub.sql",
             "tests/sql/v41_planning_contract.py",
             "tests/test_v41_sql_workflow.py",
