@@ -4,7 +4,7 @@ import { validDate, shift, weeks, horizon, lastCompleteWeek } from '../src/analy
 import { efficiency, weeklyEfficiency, efficiencyChange, homogeneousEfficiency, cohortKey } from '../src/analytics/efficiency.ts';
 import { bestActivities, projectRace } from '../src/analytics/performance.ts';
 import { metrics, recovery, recoveryTrend } from '../src/analytics/recovery.ts';
-import { advancedLoad, loadDistribution } from '../src/analytics/load.ts';
+import { advancedLoad, loadDistribution, runDistanceSummary } from '../src/analytics/load.ts';
 import { weeklyReport, reportMarkdown } from '../src/analytics/weeklyReport.ts';
 import { coachWeeklyVolume } from '../src/analytics/coachWeekly.ts';
 import { recoveryDayEvidence, recoveryWeekEvidence } from '../src/analytics/recoveryCoverage.ts';
@@ -126,6 +126,16 @@ test('advanced load handles inclusive windows, history outside the selected peri
   assert.equal(advancedLoad([], period, covered).ratio, null);
   assert.equal(advancedLoad(rows, period, ({ start }) => start >= '2026-01-06').baseline, null);
   assert.equal(loadDistribution(rows, period).distances[3].count, 1);
+});
+
+test('dashboard distance summary keeps incomplete activity measurements distinct from verified zero', () => {
+  const known = activity('2026-02-01', { distance_m: 8000 });
+  const missing = activity('2026-02-02', { id: 2, distance_m: null });
+  assert.deepEqual(runDistanceSummary([], true), { km: 0, known: 0, total: 0, complete: true });
+  assert.deepEqual(runDistanceSummary([missing], true), { km: null, known: 0, total: 1, complete: false });
+  assert.deepEqual(runDistanceSummary([known, missing], true), { km: 8, known: 1, total: 2, complete: false });
+  assert.deepEqual(runDistanceSummary([known], false), { km: 8, known: 1, total: 1, complete: false });
+  assert.deepEqual(runDistanceSummary([known], true), { km: 8, known: 1, total: 1, complete: true });
 });
 
 test('weekly report is reproducible and exposes partial and empty weeks', () => {

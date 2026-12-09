@@ -4,6 +4,17 @@ import { distanceBand, distanceLabels, runPace } from './efficiency.ts';
 
 export const coverageNote = 'Le somme descrivono le registrazioni. I confronti richiedono acquisizione conclusa e archivio verificato.';
 
+export function runDistanceSummary(runs: ActivityRow[], coverageComplete: boolean) {
+  const distances = runs.map(row => row.distance_m).filter(positive);
+  const km = distances.reduce((sum, value) => sum + value / 1000, 0);
+  return {
+    km: Number.isFinite(km) && (distances.length > 0 || (coverageComplete && runs.length === 0)) ? km : null,
+    known: distances.length,
+    total: runs.length,
+    complete: coverageComplete && distances.length === runs.length,
+  };
+}
+
 export function loadTotals(rows: ActivityRow[], period: Period, covered: Covered = () => false) {
   const runs = rows.filter(row => isRun(row) && validDate(row.date) && inside(row.date, period));
   const distances = runs.map(row => row.distance_m).filter(positive);

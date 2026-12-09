@@ -6,6 +6,7 @@ import { DataState, type DataStateKind } from './DataState';
 import { EvidenceTooltip } from './EvidenceTooltip';
 import { MetricCard, type MetricStatus } from './MetricCard';
 import { MultiProgressRing, type RingSeries } from './AdvancedVisualizations';
+import { runDistanceSummary } from '../../analytics/load';
 
 type Goal = { actual: number; target: number; unit: string; label: string; period: string };
 type Props = {
@@ -54,8 +55,9 @@ export function DashboardHome({ activities, daily, weeklyLoad, period, coverageK
   const orderedActivities = [...activities].filter(row => row.date >= period.start && row.date <= period.end)
     .sort((a, b) => b.date.localeCompare(a.date) || String(b.id).localeCompare(String(a.id)));
   const runs = orderedActivities.filter(row => row.type === 'running' || row.type === 'trail_running');
+  const distanceSummary = runDistanceSummary(runs, coverageKind === 'available');
   const knownDistances = runs.map(distance).filter((value): value is number => value != null);
-  const totalKm = knownDistances.length ? knownDistances.reduce((sum, value) => sum + value, 0) : coverageKind === 'available' ? 0 : null;
+  const totalKm = distanceSummary.km;
   const completeActivityCoverage = coverageKind === 'available';
   const activityStatus: MetricStatus = completeActivityCoverage ? 'available' : 'partial';
   const sessionCount = orderedActivities.length || completeActivityCoverage ? orderedActivities.length : null;
@@ -97,7 +99,7 @@ export function DashboardHome({ activities, daily, weeklyLoad, period, coverageK
 
   return <section className={`v4-dashboard ${demo ? 'v4-dashboard--demo' : ''}`} aria-label="Riepilogo dashboard">
     <div className="v4-dashboard-kpis v4-metric-grid">
-      <MetricCard label="Distanza corsa" value={totalKm} unit="km" window={window} source={source} status={activityStatus} detail={`${knownDistances.length}/${runs.length} corse con distanza`} icon={Route} tone="blue" trend={weekCoverageComplete ? dayVolumes : undefined}/>
+      <MetricCard label="Distanza corsa" value={totalKm} unit="km" window={window} source={source} status={distanceSummary.complete ? 'available' : 'partial'} detail={`${distanceSummary.known}/${distanceSummary.total} corse con distanza valida`} icon={Route} tone="blue" trend={weekCoverageComplete ? dayVolumes : undefined}/>
       <MetricCard label="Sedute registrate" value={sessionCount} unit="sedute" window={window} source={source} status={activityStatus} detail="Attività presenti nell'archivio" icon={Footprints} tone="violet" trend={weekCoverageComplete ? weekDays.map(day => orderedActivities.filter(row => row.date === day).length) : undefined}/>
       <MetricCard label="HRV media" value={average(hrv)} unit="ms" window={window} source={source} status={metricStatus(hrv.length)} detail={`${hrv.length} misure disponibili`} icon={HeartPulse} tone="cyan" trend={hrvWeek.every(valid) ? hrvWeek as number[] : undefined}/>
       <MetricCard label="Sonno medio" value={average(sleep)} unit="h" window={window} source={source} status={metricStatus(sleep.length)} detail={`${sleep.length} misure disponibili`} icon={Moon} tone="mint" trend={sleepWeek.every(valid) ? sleepWeek as number[] : undefined}/>
