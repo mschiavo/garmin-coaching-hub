@@ -11,6 +11,8 @@ python deploy/self-hosted/smoke.py $directory
 
 Il frontend PC è su `http://127.0.0.1:8782/`. Email e password sono in `owner-login.env` nella directory privata. Il gateway e PostgreSQL sono interni alla rete Docker. L'unico bind host è quello del frontend.
 
+Il certificato pubblico PostgreSQL è copiato dal container DB in un volume dedicato `db-ca`; la chiave privata resta nel volume di configurazione del database. Bootstrap e job writer montano solo il volume CA in sola lettura. Il writer usa `sslmode=verify-full` con hostname `db` e quel certificato come trust anchor. Non montare `db-config` o il volume dati DB nel container writer. Le connessioni PostgreSQL esterne usano sempre `verify-full` e, se il DSN non specifica una CA, il bundle CA di Requests. Le chiamate Garmin usano la verifica TLS predefinita Requests; non impostare `REQUESTS_CA_BUNDLE` con CA non attendibili.
+
 Su Windows copiare il solo valore della chiave, su una riga, e avviare `Configure-GarminKey.ps1` nella directory privata generata. Su Linux usare un editor locale protetto e impostare `GARMIN_PERSONAL_API_KEY` in `garmin.env`. Per la prima sincronizzazione usare una giornata e misurare il picco del cgroup del job. Per lo storico scegliere il mese e ripetere la misura sul job storico separato.
 
 ```powershell

@@ -62,6 +62,7 @@ def main():
     services["db"]["volumes"] = [mount if not mount.startswith("./volumes/db/data:")
                                  else "db-data:/var/lib/postgresql/data"
                                  for mount in services["db"]["volumes"]]
+    services["db"]["volumes"].append("db-ca:/etc/gch-ca")
     services["db"]["build"] = {"context": "./source", "dockerfile": "deploy/self-hosted/db.Dockerfile",
                                "args": {"BASE_IMAGE": services["db"].pop("image")}}
     services["api-gw"]["command"] = ["--concurrency", "2"]
@@ -86,7 +87,8 @@ def main():
     fields = referenced | {"VITE_SUPABASE_URL", "VITE_SUPABASE_PUBLISHABLE_KEY", "GCH_WEB_BIND"}
     write_env(root / ".env", {k: env[k] for k in sorted(fields) if k in env})
     write_env(root / "writer.env", {
-        "SUPABASE_DATABASE_URL": f"postgresql://gch_writer:{writer_password}@db:5432/postgres",
+        "SUPABASE_DATABASE_URL": "postgresql://gch_writer:" + writer_password +
+            "@db:5432/postgres?sslmode=verify-full&sslrootcert=%2Fetc%2Fgch-ca%2Fserver.crt",
         "GARMIN_TIMEZONE": "Europe/Rome",
     })
     write_env(root / "bootstrap.env", {"GCH_OWNER_EMAIL": "owner@example.com",
@@ -101,12 +103,14 @@ def main():
                        "ports": ["${GCH_WEB_BIND}:8080"], "restart": "unless-stopped",
                        "depends_on": ["api-gw"]}
     image = {"context": "./source", "dockerfile": "deploy/self-hosted/writer.Dockerfile"}
-    services["writer"] = {"build": image, "env_file": ["writer.env", "garmin.env"], "profiles": ["jobs"],
+    services["writer"] = {"build": image, "env_file": ["writer.env", "garmin.env"],
+                          "volumes": ["db-ca:/etc/gch-ca:ro"], "profiles": ["jobs"],
                           "depends_on": ["db"], "command": ["python", "sync_garmin.py"], "init": True}
-    services["bootstrap"] = {"build": image, "env_file": ["bootstrap.env"], "profiles": ["setup"],
+    services["bootstrap"] = {"build": image, "env_file": ["bootstrap.env"],
+                              "volumes": ["db-ca:/etc/gch-ca:ro"], "profiles": ["setup"],
                              "depends_on": ["db", "auth"], "command": ["python", "deploy/self-hosted/bootstrap.py"]}
     (root / "compose.yaml").write_text(yaml.safe_dump({"name": "garmin-v43", "services": services,
-                                                   "volumes": {"db-config": {}, "db-data": {}}}, sort_keys=False), encoding="utf-8")
+                                                   "volumes": {"db-config": {}, "db-data": {}, "db-ca": {}}}, sort_keys=False), encoding="utf-8")
     (root / "garmin.env").touch(mode=0o600)
     shutil.copy2(REPO / "deploy/self-hosted/Configure-GarminKey.ps1", root)
     source = root / "source"

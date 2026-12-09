@@ -11,7 +11,8 @@ from psycopg import sql
 
 def main():
     with psycopg.connect(host="db", dbname="postgres", user="postgres",
-                         password=os.environ["GCH_DB_PASSWORD"]) as conn:
+                         password=os.environ["GCH_DB_PASSWORD"], sslmode="verify-full",
+                         sslrootcert="/etc/gch-ca/server.crt") as conn:
         if conn.execute("SELECT to_regnamespace('coaching') IS NOT NULL OR to_regnamespace('planning_private') IS NOT NULL").fetchone()[0]:
             raise RuntimeError("The application schema already exists")
         existing = conn.execute("SELECT id FROM auth.users WHERE email = %s",

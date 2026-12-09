@@ -278,11 +278,11 @@ class Reliability(TestCase):
     def test_crash_lock_release_and_concurrency(self):
         with connect(LOCAL_DB) as first, connect(LOCAL_DB) as other:
             first.execute("SELECT pg_advisory_lock(%s)", (LOCK,))
-            with patch("garmin_coverage.psycopg.connect", return_value=other):
+            with patch("garmin_coverage.connect_verified", return_value=other):
                 with self.assertRaisesRegex(RuntimeError, "già in corso"), writer("synthetic"):
                     pass
             first.execute("SELECT pg_advisory_unlock(%s)", (LOCK,))
-        with connect(LOCAL_DB) as first, patch("garmin_coverage.psycopg.connect", return_value=first):
+        with connect(LOCAL_DB) as first, patch("garmin_coverage.connect_verified", return_value=first):
             with self.assertRaisesRegex(RuntimeError, "synthetic"), writer("synthetic"):
                 raise RuntimeError("synthetic")
         with connect(LOCAL_DB) as first:

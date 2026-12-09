@@ -115,7 +115,7 @@ class GarminCoverageTests(TestCase):
 
     def test_dry_run_never_calls_garmin_or_writer(self):
         with patch.object(repair_garmin.sys, "argv", ["repair_garmin.py", "2024-02-29", "2024-02-29"]), \
-             patch.object(repair_garmin.psycopg, "connect") as connect, \
+             patch.object(repair_garmin, "connect_verified") as connect, \
              patch.object(repair_garmin, "authenticate_garmin") as authenticate, \
              patch.object(repair_garmin, "writer") as writer, \
              patch.object(repair_garmin, "fail_if_missing_env", return_value="synthetic"), \

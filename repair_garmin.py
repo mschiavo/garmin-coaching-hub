@@ -4,10 +4,9 @@ from datetime import date, datetime
 import json
 import sys
 
-import psycopg
 from garmin_personal_api import GarminPersonalApiClient
 
-from garmin_coverage import ImportJob, daily_import, error_code, repair_plan, schema_version, writer
+from garmin_coverage import ImportJob, connect_verified, daily_import, error_code, repair_plan, schema_version, writer
 from sync_garmin import TIMEZONE, authenticate_garmin, fail_if_missing_env, import_activities, run_job
 
 
@@ -30,7 +29,7 @@ def main():
         parser.error("Intervallo passato o corrente di massimo 31 giorni")
     database_url = fail_if_missing_env("SUPABASE_DATABASE_URL")
     if not args.execute:
-        with psycopg.connect(database_url, sslmode="require", connect_timeout=15) as conn:
+        with connect_verified(database_url, connect_timeout=15) as conn:
             conn.read_only = True
             with conn.transaction():
                 tasks = plan(conn, args.start, args.end)
