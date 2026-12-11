@@ -5,7 +5,7 @@
 - Dedicated worktree: `release/v4-5-data-consolidation`.
 - Base commit: `1293e88e2a38d71d7aeb561865a1769279ceedf1` (`fix(deploy): preserve verified NAS backup path`), selected from the V4.5 release line. This local baseline is isolated from `feature/garmin-data-consolidation` and V4.6; it contains migrations 0034–0038 only.
 - No push, NAS deployment, production migration, real Garmin API call, or Cloud change was performed.
-- Changes are restricted to missing/partial run-distance presentation, PostgreSQL writer TLS verification and CA distribution, plus their regression/integration harnesses.
+- Changes include the approved missing/partial data presentation fixes, writer TLS/CA handling, safer Compose startup diagnostics, and one gated frontend/writer release procedure with regression coverage. No schema or migration change is included.
 
 ## Changes
 
@@ -19,7 +19,7 @@
 - Analytics/data/planning tests: 63 passed.
 - Training Load: 5 passed.
 - TypeScript/Vite production build: passed.
-- Python unittest suite: 64 passed; `py_compile` passed.
+- Python unittest suite: 70 passed; `py_compile` passed.
 - PostgreSQL SQL contract/reliability tests on disposable PostgreSQL: 17 passed.
 - Planning schema/RPC contract tests on disposable PostgreSQL: 14 passed.
 - Browser suite desktop/mobile: 61 passed, 5 pre-existing skips.
@@ -27,26 +27,22 @@
 - TLS staging: valid CA/hostname accepted; untrusted CA, expired certificates and hostname mismatch rejected for PostgreSQL and Garmin HTTPS client paths.
 - Disposable migration/backup-restore staging suite: 1 passed.
 - Backup procedure tests in Linux Docker: 16 passed, 1 skipped.
-- `sh -n` and `git diff --check`: passed.
+- Release runner/admin/evidence scripts: POSIX `sh -n` passed in Alpine Linux; fake-Docker writer image/exit-code tests passed. The admin Compose parser was run against a locally prepared Compose render and verified the expected `jobs` service, image refs, CA-only mount, TLS mode, PostgREST 16.6 and LAN port. The production-only ACL query was executed against ephemeral PostgreSQL and returned anon denied / authenticated, postgres and service_role allowed. The final regression suite also asserts that a failed/partial frontend Compose promotion remains rollback-eligible. `git diff --check`: passed.
 
 All database writes above used disposable local containers and synthetic data. No Garmin personal key or personal activity data was used in the test chain.
 
-## NAS compatibility gate — pending owner-run read-only inspection
+## NAS release readiness — gated, not executed
 
-The initial inventory script omitted `/etc/cron.d`, causing its empty schedule section. A subsequent unprivileged read-only SSH probe found two configured entries there: writer at 02:30 and backup at 05:30. This proves configuration only; it does not prove that the cron daemon is active or either job has succeeded. Job status/logs and Docker/TLS state are protected from the ordinary SSH account.
+The NAS still has the last recorded writer result `2026-12-04T11:00:39Z failed exit=1`. The reason for that real run is not recoverable from the evidence currently available. The later diagnostic result `exit=16 category=compose_startup` was a Compose startup result, not a PostgreSQL TLS verdict. The earlier probe hid Compose stderr and used `--pull never`, so it could not distinguish unsupported CLI options, a missing local writer image, or another startup condition. No particular one of those causes is claimed as proven.
 
-The corrected read-only script is now at `~/.gch-v43-deploy/nas-v45-readonly-inventory-rc2.sh`, mode 0600, byte-for-byte verified against the local file (SHA-256 `f3055c5b9f887e66450ae571b303c18efac2635d03dffc4fb25b68d497d6e9e0`), with remote `sh -n` passed. It includes all Compose profiles (including temporary writer configuration), scans `/etc/cron.d`, checks cron daemon PID evidence and emits only sanitized last writer/backup status. It reports Compose/container/image identity, writer TLS endpoint parameters (without username/password/DSN), server certificate metadata and SAN, key permissions, cron/lock, resources, protected service health, and read-only database inventory/ACL status. It starts no container and writes no production file/database state.
+The local runner now resolves the `jobs` profile image, verifies it is already present before starting, keeps rendered Compose configuration in mode-0600 temporary files, emits only a sanitized category on config errors, and preserves the writer's exit code. This prevents a missing image/config failure from being reported as Garmin or TLS authentication. The release script loads the pinned writer image before probing, checks the actual compose image target, and keeps Compose/Docker stderr private; a subsequent error is categorized without printing credentials.
 
-The required command is:
+The public server certificate is the already-observed self-anchor for DNS `db`; only the public certificate is mounted read-only at `/etc/gch-ca/server.crt`. The writer image has no credential environment baked into it and no private key mount. `connect_verified` forces libpq `verify-full` and uses that mounted CA when a DSN does not specify another root certificate. In the complete ephemeral Compose chain, the writer connected to PostgreSQL using host `db`, `pg_stat_ssl` confirmed TLS, the HTTPS Garmin stub returned one synthetic activity plus three metric days, and the repeated sync inserted no duplicate activity. Auth, PostgREST 16.6, anonymous RPC denial, dashboard HTTP, and authenticated Playwright integration all passed.
 
-```powershell
-ssh -t -o StrictHostKeyChecking=yes slave@192.168.0.27 'sudo sh "$HOME/.gch-v43-deploy/nas-v45-ops-evidence.sh"'
-```
+The release package contains only the frontend and writer images plus the runner/helper files. The frontend build config was read from the currently served public dashboard bundle and checked to contain the NAS LAN origin and an `anon` JWT role; no Garmin, database, service-role, or private-key credential was included. The package SHA-256 is `487fbb0caf07afca9e6fd5a5c8de68edde336cbf6ec7745c2eff9f1ad36b20ea` (inner image archive `61f20094b7637f0312b07ec2afc484f64d7680a66da6f232ad15bdf1ceadf4f3`). Image IDs: web `sha256:2ce1cf56e191aee1ff1945bc7b6092c37253276c54d7c5465a7b7fc63c686769`; writer `sha256:cb117230ec9e1e90bd0d5deb88428795a174394a96ae6640f1355442ef55a208`. The pinned administrative script SHA-256 is `6be9c182de29c43f1d8ab6c94fac644d65076c6552037acdb49af1d0c1543dd9`. The package and script were staged under the NAS operator's private SSH home at `~/.gch-v43-deploy/v45-data-consolidation-5994b/`; remote SHA-256 verification and POSIX syntax checks of the admin and bundled runner/helper passed. This was file staging only: no privileged operation, migration, database, volume, cron, writer invocation, Cloud service, or NAS container was changed. The admin script will verify the active Compose image identities, port binding, PostgREST 16.6, certificate mount, cron entries and Europe/Rome winter/summer offset rules, lock, memory, swap, OOM counters, other services, and a fresh SHA/TOC-verified backup before it can load images or run the real writer. It then performs one real Garmin sync, validates coverage and duplicate-free inventory, and promotes only `web`; it automatically restores prior web/writer image references and runner files on a post-change failure without restoring the database.
 
-The operator script is installed mode 0600 with local/remote SHA-256 `15041607ef6fca4798161d247d2aee29afb40123710b7f788ab86d99462780a5`; remote POSIX syntax passed. It reads the protected last sync/backup status and already-sanitized job logs, database activity/metric dates and coverage in a read-only transaction, latest backup checksum/TOC, cron definition and daemon evidence. It performs one no-Garmin, SELECT-only connection probe through the temporary Compose `writer` service while holding the shared lock; the probe forces `verify-full`, confirms `pg_stat_ssl`, mounts only a public server certificate read-only when needed, and prints categorized errors without DSN/credentials. The public certificate is copied to the private operator staging directory under a hash-derived name; the key is never copied. The script’s overall exit is nonzero if the recorded latest sync/backup or a critical check fails, while retaining the sanitized evidence report.
-
-Known NAS evidence before this probe: the last recorded sync was `2026-12-04T11:00:39Z`, failed with exit 1. Its cause and any later successes are **not established** until the protected log/status output is reviewed. Cron entries are present (02:30 writer, 05:30 backup), but scheduler execution and last successes remain unverified. Until the command output is reviewed, the actual writer TLS config, verify-full handshake, latest sync success, live backup status, and exact rollback image references remain **unverified**. Do not deploy or replace NAS certificates based solely on the local synthetic setup.
+**NAS runtime remains unverified.** The current local session cannot run the required privileged operation, so the protected Docker/DB preflight and the real writer/TLS handshake remain for the owner-authorized command. The script is staged but has not been executed. It fails closed if any precondition (including the current NAS Compose/TLS/image identity, backup, memory, lock, timezone, or service health) differs. Until that invocation succeeds, the writer's real Garmin authentication, real NAS TLS handshake, current cron daemon/success state, post-sync coverage, and the release are not claimed as restored.
 
 ## Release decision
 
-**Local V4.5 consolidation code: validated. NAS release: not yet ready for authorization.** The blocking evidence is the owner-run, sudo read-only NAS inventory above. No deploy command is prepared because the production runtime and TLS identity must first be reconciled with the candidate.
+**Local consolidation package: prepared, transferred to private NAS staging, and hash/syntax verified. NAS release: awaiting explicit authorization and its gated administrative run.** The NAS application runtime has not been modified. Do not interpret the passed synthetic TLS/integration chain as a real NAS writer success.

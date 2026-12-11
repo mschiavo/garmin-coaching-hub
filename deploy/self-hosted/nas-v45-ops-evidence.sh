@@ -135,6 +135,12 @@ w=json.load(open(sys.argv[1],encoding='utf-8')).get('services',{}).get('writer')
 print('missing' if not w else ('yes' if not any('server.key' in str(x) for x in v) and all(isinstance(x,dict) and x.get('read_only',False) and str(x.get('target','')).startswith('/etc/gch-ca') for x in v) else 'no'))
 PY
 )
+        WRITER_IMAGE=$(python3 - "$TMP/compose.json" <<'PY'
+import json,sys
+c=json.load(open(sys.argv[1],encoding='utf-8')); w=c.get('services',{}).get('writer') or {}
+print(w.get('image') or ((c.get('name') or '')+'-writer' if c.get('name') else ''))
+PY
+)
         if [ "$SAFE" = yes ] && [ -e "$LOCK" ] && command -v flock >/dev/null 2>&1; then
           TLS_CODE='import os,sys
 from psycopg import connect
@@ -154,18 +160,26 @@ except Exception as e:
  for n,v in (("certificate verify failed","ca_or_certificate"),("could not read root certificate file","ca_missing"),("root certificate file","ca_missing"),("certificate has expired","certificate_expired"),("certificate is not yet valid","certificate_not_yet_valid"),("does not match","hostname_mismatch"),("password authentication failed","postgres_authentication"),("could not translate host name","dns"),("connection refused","connection_refused"),("timeout expired","timeout"),("no pg_hba.conf entry","pg_hba")):
   if n in m: k=v; break
  print("writer_tls_probe=failed category="+k+" exception="+type(e).__name__); sys.exit(1)'
-          if ! flock -n "$LOCK" true; then
+          if [ -z "$WRITER_IMAGE" ] || ! "$DOCKER" image inspect "$WRITER_IMAGE" >/dev/null 2>&1; then
+            echo 'writer_tls_probe=blocked writer_image_missing'
+            RESULT=1
+          elif ! flock -n "$LOCK" true; then
             echo 'writer_tls_probe=blocked shared_lock_busy'; RESULT=1
           else
             set +e
-            flock -n "$LOCK" "$DOCKER" compose --project-name garmin-v43 --project-directory "$STACK" --file "$COMPOSE" --profile '*' run --rm --no-deps -T --no-build --pull never --volume "$TMP/server.crt:/tmp/gch-server.crt:ro" --entrypoint python writer -c "$TLS_CODE" >"$TMP/tls.out" 2>"$TMP/tls.err"
+            flock -n "$LOCK" "$DOCKER" compose --project-name garmin-v43 --project-directory "$STACK" --file "$COMPOSE" --profile jobs run --rm --no-deps -T --volume "$TMP/server.crt:/tmp/gch-server.crt:ro" --entrypoint python writer -c "$TLS_CODE" >"$TMP/tls.out" 2>"$TMP/tls.err"
             RC=$?
             set -e
             TLS_LINE=$(grep -m 1 '^writer_tls_probe=' "$TMP/tls.out" 2>/dev/null || true)
             if [ -n "$TLS_LINE" ]; then echo "$TLS_LINE"
-            elif grep -qi 'no such image\|pull access denied\|image not found' "$TMP/tls.err"; then echo 'writer_tls_probe=blocked writer_image_missing'
-            elif [ "$RC" -eq 1 ] && [ ! -s "$TMP/tls.err" ]; then echo 'writer_tls_probe=blocked shared_lock_busy'
-            else echo "writer_tls_probe=failed exit=$RC category=compose_startup"; fi
+            elif grep -Eqi 'unknown flag|unknown shorthand flag|unknown option' "$TMP/tls.err"; then echo "writer_tls_probe=blocked exit=$RC category=compose_option_unsupported"
+            elif grep -Eqi 'no such image|pull access denied|image not found' "$TMP/tls.err"; then echo "writer_tls_probe=blocked exit=$RC category=writer_image_missing"
+            elif grep -Eqi 'no such service|service .* not found' "$TMP/tls.err"; then echo "writer_tls_probe=blocked exit=$RC category=compose_service_missing"
+            elif grep -Eqi 'cannot connect to the docker daemon|permission denied' "$TMP/tls.err"; then echo "writer_tls_probe=blocked exit=$RC category=docker_daemon_unavailable"
+            elif grep -Eqi 'invalid mount config|mounts denied' "$TMP/tls.err"; then echo "writer_tls_probe=blocked exit=$RC category=writer_mount_invalid"
+            elif grep -Eqi 'no space left|not enough memory|out of memory' "$TMP/tls.err"; then echo "writer_tls_probe=blocked exit=$RC category=host_resource_exhausted"
+            elif [ "$RC" -eq 0 ]; then echo 'writer_tls_probe=failed category=probe_output_missing'
+            else echo "writer_tls_probe=failed exit=$RC category=compose_startup_unclassified"; fi
             echo "writer_tls_probe_exit=$RC"
             [ "$RC" -eq 0 ] || RESULT=1
           fi

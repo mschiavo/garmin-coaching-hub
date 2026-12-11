@@ -84,6 +84,14 @@ def main() -> None:
     try:
         run([sys.executable, str(ROOT / "deploy/self-hosted/prepare.py"), str(temp),
              "--public-url", "http://127.0.0.1:54321", "--bind", "127.0.0.1:54323"], cwd=ROOT)
+        # Exercise the NAS-compatible fallback: the self-signed public CA is
+        # mounted read-only at /etc/gch-ca/server.crt, even if the DSN omits it.
+        writer_env = temp / "writer.env"
+        writer_settings = writer_env.read_text(encoding="utf-8")
+        ca_option = "&sslrootcert=%2Fetc%2Fgch-ca%2Fserver.crt"
+        if ca_option not in writer_settings:
+            raise RuntimeError("prepared writer DSN did not contain the expected CA option")
+        writer_env.write_text(writer_settings.replace(ca_option, ""), encoding="utf-8")
         os.environ["COMPOSE_PROJECT_NAME"] = project
         parsed = yaml.safe_load(compose.read_text(encoding="utf-8"))
         parsed["services"]["api-gw"]["ports"] = ["127.0.0.1:54321:8000"]

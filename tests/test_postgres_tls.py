@@ -25,6 +25,13 @@ class VerifiedPostgresConnection(TestCase):
         self.assertEqual(connect.call_args.kwargs["sslmode"], "verify-full")
         self.assertEqual(connect.call_args.kwargs["sslrootcert"], "system")
 
+    @patch("garmin_coverage.psycopg.connect")
+    @patch("garmin_coverage.os.path.isfile", return_value=True)
+    def test_prefers_the_read_only_self_hosted_ca_mount_when_dsn_has_no_ca(self, _is_file, connect):
+        connect_verified("postgresql://writer:synthetic@db/postgres")
+        self.assertEqual(connect.call_args.kwargs["sslmode"], "verify-full")
+        self.assertEqual(connect.call_args.kwargs["sslrootcert"], "/etc/gch-ca/server.crt")
+
     def test_rejects_modes_that_allow_unverified_transport(self):
         for mode in ("disable", "allow", "prefer"):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "must not permit"):

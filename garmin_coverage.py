@@ -43,7 +43,10 @@ def connect_verified(database_url, **kwargs):
     sslmode = options.get("sslmode", kwargs.get("sslmode"))
     if sslmode in {"disable", "allow", "prefer"}:
         raise ValueError("Database TLS configuration must not permit unverified connections")
-    rootcert = options.get("sslrootcert") or kwargs.pop("sslrootcert", None) or requests_ca_bundle()
+    rootcert = options.get("sslrootcert") or kwargs.pop("sslrootcert", None)
+    if not rootcert:
+        mounted_ca = "/etc/gch-ca/server.crt"
+        rootcert = mounted_ca if os.path.isfile(mounted_ca) else requests_ca_bundle()
     kwargs.pop("sslmode", None)
     return psycopg.connect(database_url, sslmode="verify-full", sslrootcert=rootcert, **kwargs)
 
