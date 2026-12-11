@@ -51,7 +51,7 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 
 docker, project, workdir, compose_file = sys.argv[1:]
-command = [docker, "compose", "--project-name", project, "--project-directory", workdir,
+command = [docker, "compose", "--profile", "*", "--project-name", project, "--project-directory", workdir,
            "--file", compose_file, "config", "--format", "json"]
 try:
     result = subprocess.run(command, check=True, stdout=subprocess.PIPE,
@@ -93,7 +93,8 @@ for name, service in sorted(config.get("services", {}).items()):
         mounts.append(f"{source}->{target}{readonly}")
     environment = service.get("environment", {}) or {}
     names = sorted(environment.keys()) if isinstance(environment, dict) else []
-    print("service=" + "|".join((name, str(image), ",".join(ports) or "none",
+    profiles = ",".join(service.get("profiles", []) or []) or "default"
+    print("service=" + "|".join((name, str(image), profiles, ",".join(ports) or "none",
                                 ",".join(mounts) or "none", ",".join(names) or "none")))
     if "SUPABASE_DATABASE_URL" in environment:
         print(safe_connection(environment["SUPABASE_DATABASE_URL"]))
@@ -155,13 +156,54 @@ done
 
 printf '%s\n' 'cron_schedules=source|schedule|kind'
 operator="${SUDO_USER:-slave}"
-for cron_file in /etc/crontab /var/spool/cron/crontabs/root /var/spool/cron/crontabs/"$operator"; do
+print_cron_file() {
+  cron_file=$1
   if [ -r "$cron_file" ]; then
-    awk -v source="$cron_file" 'NF >= 6 && $1 !~ /^#/ && tolower($0) ~ /(gch|garmin)/ {kind=tolower($0); if (kind ~ /backup/) kind="backup"; else if (kind ~ /history/) kind="history-import"; else if (kind ~ /sync|writer/) kind="writer"; else kind="gch-job"; printf "%s|%s %s %s %s %s|%s\n", source,$1,$2,$3,$4,$5,kind}' "$cron_file"
+    awk -v source="$cron_file" 'NF >= 7 && $1 !~ /^#/ && tolower($0) ~ /(gch|garmin)/ {kind=tolower($0); if (kind ~ /backup/) kind="backup"; else if (kind ~ /history/) kind="history-import"; else if (kind ~ /sync|writer/) kind="writer"; else kind="gch-job"; printf "%s|%s %s %s %s %s|%s\n", source,$1,$2,$3,$4,$5,kind}' "$cron_file"
   fi
+}
+for cron_file in /etc/crontab /var/spool/cron/crontabs/root /var/spool/cron/crontabs/"$operator"; do
+  print_cron_file "$cron_file"
 done
+if [ -d /etc/cron.d ]; then
+  for cron_file in /etc/cron.d/*; do
+    [ -f "$cron_file" ] && print_cron_file "$cron_file"
+  done
+fi
 if command -v crontab >/dev/null 2>&1; then
   crontab -l -u "$operator" 2>/dev/null | awk 'NF >= 6 && $1 !~ /^#/ && tolower($0) ~ /(gch|garmin)/ {kind=tolower($0); if (kind ~ /backup/) kind="backup"; else if (kind ~ /history/) kind="history-import"; else if (kind ~ /sync|writer/) kind="writer"; else kind="gch-job"; printf "user-crontab|%s %s %s %s %s|%s\n",$1,$2,$3,$4,$5,kind}' || true
+fi
+
+printf '%s\n' 'cron_daemon_status:'
+cron_pid=''
+for pid_file in /var/run/crond.pid /run/crond.pid /var/run/cron.pid /run/cron.pid; do
+  if [ -r "$pid_file" ]; then
+    candidate=$(cat "$pid_file" 2>/dev/null || true)
+    case "$candidate" in ''|*[!0-9]*) ;; *) if kill -0 "$candidate" 2>/dev/null; then cron_pid=$candidate; break; fi ;; esac
+  fi
+done
+if [ -n "$cron_pid" ]; then
+  printf 'cron_daemon=running pid=%s\n' "$cron_pid"
+elif command -v pidof >/dev/null 2>&1 && { cron_pid=$(pidof crond 2>/dev/null || pidof cron 2>/dev/null || true); } && [ -n "$cron_pid" ]; then
+  printf 'cron_daemon=running pid=%s\n' "$cron_pid"
+else
+  printf '%s\n' 'cron_daemon=not_verified'
+fi
+
+printf '%s\n' 'last_job_status=job|timestamp_utc|result|exit_code'
+status_file=${workdir:+$(dirname "$workdir")/job-status.log}
+if [ -n "$status_file" ] && [ -r "$status_file" ]; then
+  awk '
+    $2 == "sync" || $2 == "backup" {
+      result = $3 == "OK" ? "success" : ($3 == "FAILED" ? "failed" : "unknown")
+      exit_code = "not_recorded"
+      for (i=1; i<=NF; i++) if ($i ~ /^exit=/) { split($i, pair, "="); exit_code=pair[2] }
+      latest[$2] = $1 "|" result "|" exit_code
+    }
+    END { for (job in latest) print job "|" latest[job] }
+  ' "$status_file" | sort
+else
+  printf '%s\n' 'job_status=unreadable_or_absent'
 fi
 
 printf '%s\n' 'lock_checks=path|status'

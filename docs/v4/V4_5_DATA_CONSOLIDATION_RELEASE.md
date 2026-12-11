@@ -33,12 +33,14 @@ All database writes above used disposable local containers and synthetic data. N
 
 ## NAS compatibility gate — pending owner-run read-only inspection
 
-The existing NAS deployment cannot be called compatible yet: the regular SSH account cannot inspect the Docker daemon or protected Compose/TLS configuration. A sanitized, read-only inventory script has been transferred to the private operator home and verified byte-for-byte (SHA-256 `d5929956cece2985fd32c57272949bb0d1488a9b59d529b27d922d82ae6b4bce`); remote `sh -n` passed. It reports Compose/container/image identity, current writer TLS endpoint parameters (without username/password/DSN), server certificate metadata and SAN, key permissions, cron/lock, resources, protected service health, and read-only database inventory/ACL status. It starts no container and writes no production file/database state.
+The initial inventory script omitted `/etc/cron.d`, causing its empty schedule section. A subsequent unprivileged read-only SSH probe found two configured entries there: writer at 02:30 and backup at 05:30. This proves configuration only; it does not prove that the cron daemon is active or either job has succeeded. Job status/logs and Docker/TLS state are protected from the ordinary SSH account.
+
+The corrected read-only script is now at `~/.gch-v43-deploy/nas-v45-readonly-inventory-rc2.sh`, mode 0600, byte-for-byte verified against the local file (SHA-256 `f3055c5b9f887e66450ae571b303c18efac2635d03dffc4fb25b68d497d6e9e0`), with remote `sh -n` passed. It includes all Compose profiles (including temporary writer configuration), scans `/etc/cron.d`, checks cron daemon PID evidence and emits only sanitized last writer/backup status. It reports Compose/container/image identity, writer TLS endpoint parameters (without username/password/DSN), server certificate metadata and SAN, key permissions, cron/lock, resources, protected service health, and read-only database inventory/ACL status. It starts no container and writes no production file/database state.
 
 The required command is:
 
 ```powershell
-ssh -t -o StrictHostKeyChecking=yes slave@192.168.0.27 'sudo sh "$HOME/.gch-v43-deploy/nas-v45-readonly-inventory-rc1.sh"'
+ssh -t -o StrictHostKeyChecking=yes slave@192.168.0.27 'sudo sh "$HOME/.gch-v43-deploy/nas-v45-readonly-inventory-rc2.sh"'
 ```
 
 Until that sanitized output is reviewed, the exact production V4.5 image/revision, active Compose path, PostgreSQL certificate/hostname compatibility, live job state, rollback image references, and resource margin remain **unverified**. Do not deploy from this candidate or replace NAS certificates based solely on the local synthetic setup.
