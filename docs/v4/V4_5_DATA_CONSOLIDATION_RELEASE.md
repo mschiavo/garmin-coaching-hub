@@ -40,10 +40,12 @@ The corrected read-only script is now at `~/.gch-v43-deploy/nas-v45-readonly-inv
 The required command is:
 
 ```powershell
-ssh -t -o StrictHostKeyChecking=yes slave@192.168.0.27 'sudo sh "$HOME/.gch-v43-deploy/nas-v45-readonly-inventory-rc2.sh"'
+ssh -t -o StrictHostKeyChecking=yes slave@192.168.0.27 'sudo sh "$HOME/.gch-v43-deploy/nas-v45-ops-evidence.sh"'
 ```
 
-Until that sanitized output is reviewed, the exact production V4.5 image/revision, active Compose path, PostgreSQL certificate/hostname compatibility, live job state, rollback image references, and resource margin remain **unverified**. Do not deploy from this candidate or replace NAS certificates based solely on the local synthetic setup.
+The operator script is installed mode 0600 with local/remote SHA-256 `15041607ef6fca4798161d247d2aee29afb40123710b7f788ab86d99462780a5`; remote POSIX syntax passed. It reads the protected last sync/backup status and already-sanitized job logs, database activity/metric dates and coverage in a read-only transaction, latest backup checksum/TOC, cron definition and daemon evidence. It performs one no-Garmin, SELECT-only connection probe through the temporary Compose `writer` service while holding the shared lock; the probe forces `verify-full`, confirms `pg_stat_ssl`, mounts only a public server certificate read-only when needed, and prints categorized errors without DSN/credentials. The public certificate is copied to the private operator staging directory under a hash-derived name; the key is never copied. The script’s overall exit is nonzero if the recorded latest sync/backup or a critical check fails, while retaining the sanitized evidence report.
+
+Known NAS evidence before this probe: the last recorded sync was `2026-12-04T11:00:39Z`, failed with exit 1. Its cause and any later successes are **not established** until the protected log/status output is reviewed. Cron entries are present (02:30 writer, 05:30 backup), but scheduler execution and last successes remain unverified. Until the command output is reviewed, the actual writer TLS config, verify-full handshake, latest sync success, live backup status, and exact rollback image references remain **unverified**. Do not deploy or replace NAS certificates based solely on the local synthetic setup.
 
 ## Release decision
 
