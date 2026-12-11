@@ -105,13 +105,28 @@ class NasReleaseScriptSafety(unittest.TestCase):
         self.assertNotIn("supabase/migrations", source)
         self.assertNotIn("compose down", source)
         self.assertEqual(source.count('run-writer.sh" "$STACK" sync'), 1)
-        self.assertEqual(source.count("compose up -d --no-deps --no-build web"), 2)
+        self.assertEqual(source.count("compose up -d --no-deps --no-build web"), 3)
+        self.assertIn("shared_job_lock=acquired", source)
+        self.assertIn("package_missing_release_marker_helper", source)
+        self.assertIn("blocked_marker_size_unexpected", source)
+        self.assertIn("multiple_unresolved_release_rollbacks", source)
+        self.assertIn('cp -p "$BLOCKED" "$RECOVERY_DIR/blocked.original"', source)
+        self.assertIn("blocked_marker_recovery=classified", source)
+        self.assertIn("original_restored_after_aborted_release", source)
+        self.assertIn("restore_origin_snapshot", source)
+        self.assertIn("database_untouched=yes", source)
+        self.assertLess(source.index("flock -n 9"), source.index("\nrecover_existing_marker\n"))
+        recovery_replace = source.index('replace_recovered_marker\nif [ "$SKIP_RELEASE"')
+        self.assertLess(source.index("backup=verified"), recovery_replace)
+        self.assertIn("EXPECTED_BASE_WEB_IMAGE=garmin-v45-web:nas", source)
+        self.assertIn("--active-job \"$ACTIVE_JOB\"", source)
+        self.assertIn("writer_block_marker=removed_after_verified_completion", source)
 
         order = [
             source.index("backup=verified"),
             source.index('"$DOCKER" load -i'),
             source.index('"$DOCKER" tag "$WEB_ARTIFACT" "$WEB_IMAGE"'),
-            source.index("STAGE_NAME=writer_tls_verify_full"),
+            source.index("\nverify_writer_tls\n", source.index("STAGE_NAME=load_release_images")),
             source.index('run_writer_guarded "$RAW"'),
             source.index("STAGE_NAME=frontend_promotion"),
         ]

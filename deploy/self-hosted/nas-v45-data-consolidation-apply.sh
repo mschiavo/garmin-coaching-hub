@@ -14,7 +14,7 @@ DOCKER=/var/packages/ContainerManager/target/usr/bin/docker
 PACKAGE_NAME=v45-data-consolidation-payload.tar
 WEB_ARTIFACT=gch-v45-web:dc5994b
 WRITER_ARTIFACT=gch-v45-writer:dc5994b
-EXPECTED_PACKAGE_SHA=487fbb0caf07afca9e6fd5a5c8de68edde336cbf6ec7745c2eff9f1ad36b20ea
+EXPECTED_PACKAGE_SHA=20713f378d9cbcd414c06012d9e59f8f5f3179648fdd376d6bb2562bc895f3cc
 EXPECTED_IMAGES_SHA=61f20094b7637f0312b07ec2afc484f64d7680a66da6f232ad15bdf1ceadf4f3
 MIN_AVAILABLE_KIB=307200
 STOP_AVAILABLE_KIB=153600
@@ -30,11 +30,20 @@ WRITER_TAGGED=0
 RUNNER_SAVED=0
 OLD_WRITER_PRESENT=0
 HELPER_EXISTED=0
+BLOCKED_EXISTED=0
+OLD_MARKER_ARCHIVED=0
+SKIP_RELEASE=0
+RECOVERY_DIR=''
+ORIGIN_ROLLBACK=''
+ORIGIN_REPORT=''
+RECOVERY_ACTION=''
+EXPECTED_BASE_WEB_IMAGE=garmin-v45-web:nas
 
 OPHOME=$(awk -F: -v u="$OPERATOR" '$1==u {print $6}' /etc/passwd)
 [ "$(id -u)" -eq 0 ] || { echo 'blocked=requires_sudo'; exit 2; }
 [ -n "$OPHOME" ] && [ -d "$OPHOME/.gch-v43-deploy" ] || { echo 'blocked=operator_staging_missing'; exit 2; }
-STAGE=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b
+PREVIOUS_STAGE=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b
+STAGE=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b-recovery
 [ -d "$STAGE" ] || { echo 'blocked=release_package_staging_missing'; exit 2; }
 PACKAGE=$STAGE/$PACKAGE_NAME
 [ "${1:-}" = apply ] || { echo 'blocked=explicit_apply_argument_required'; exit 2; }
@@ -144,6 +153,252 @@ rollback_images() {
     return "$rc"
 }
 
+state_value() {
+    awk -F= -v wanted="$1" '$1==wanted {print substr($0,index($0,"=")+1); found=1; exit} END{if(!found) exit 1}' "$2"
+}
+
+valid_sha256() {
+    printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{64}$'
+}
+
+validate_origin_snapshot() {
+    ORIGIN_STATE=$ORIGIN_ROLLBACK/rollback-state.txt
+    [ -s "$ORIGIN_STATE" ] || return 1
+    ORIGIN_WEB_IMAGE=$(state_value web_service_image "$ORIGIN_STATE") || return 1
+    ORIGIN_WEB_ID=$(state_value web_previous_image_id "$ORIGIN_STATE") || return 1
+    ORIGIN_WEB_TAG=$(state_value web_rollback_tag "$ORIGIN_STATE") || return 1
+    ORIGIN_WRITER_IMAGE=$(state_value writer_service_image "$ORIGIN_STATE") || return 1
+    ORIGIN_WRITER_ID=$(state_value writer_previous_image_id "$ORIGIN_STATE") || return 1
+    ORIGIN_WRITER_PRESENT=$(state_value writer_previous_tag_present "$ORIGIN_STATE") || return 1
+    ORIGIN_WRITER_TAG=$(state_value writer_rollback_tag "$ORIGIN_STATE") || return 1
+    ORIGIN_RUNNER_SHA=$(state_value run_writer_previous_sha256 "$ORIGIN_STATE") || return 1
+    ORIGIN_HELPER_SHA=$(state_value compose_helper_previous_sha256 "$ORIGIN_STATE" 2>/dev/null || true)
+    [ "$ORIGIN_WEB_IMAGE" = "$WEB_IMAGE" ] && [ "$ORIGIN_WRITER_IMAGE" = "$WRITER_IMAGE" ] || return 1
+    [ "$ORIGIN_WEB_TAG" = "gch-v45-rollback-web:$ORIGIN_TOKEN" ] || return 1
+    [ "$ORIGIN_WRITER_TAG" = "gch-v45-rollback-writer:$ORIGIN_TOKEN" ] || return 1
+    printf '%s\n' "$ORIGIN_WEB_ID" | grep -Eq '^sha256:[0-9a-f]{64}$' || return 1
+    "$DOCKER" image inspect "$ORIGIN_WEB_ID" >/dev/null 2>&1 || return 1
+    valid_sha256 "$ORIGIN_RUNNER_SHA" || return 1
+    [ -s "$ORIGIN_ROLLBACK/run-writer.sh" ] || return 1
+    [ "$(sha256sum "$ORIGIN_ROLLBACK/run-writer.sh" | awk '{print $1}')" = "$ORIGIN_RUNNER_SHA" ] || return 1
+    case "$ORIGIN_WRITER_PRESENT" in
+        1)
+            printf '%s\n' "$ORIGIN_WRITER_ID" | grep -Eq '^sha256:[0-9a-f]{64}$' || return 1
+            "$DOCKER" image inspect "$ORIGIN_WRITER_ID" >/dev/null 2>&1 || return 1
+            valid_sha256 "$ORIGIN_HELPER_SHA" || return 1
+            [ -s "$ORIGIN_ROLLBACK/compose-job.py" ] || return 1
+            [ "$(sha256sum "$ORIGIN_ROLLBACK/compose-job.py" | awk '{print $1}')" = "$ORIGIN_HELPER_SHA" ] || return 1
+            ;;
+        0)
+            [ "$ORIGIN_WRITER_ID" = none ] && [ "$ORIGIN_HELPER_SHA" = absent ] || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+restore_origin_snapshot() {
+    emit "marker_recovery=rolling_back_partial_release snapshot=$(basename "$ORIGIN_ROLLBACK")"
+    "$DOCKER" tag "$ORIGIN_WEB_ID" "$WEB_IMAGE" || return 1
+    if [ "$ORIGIN_WRITER_PRESENT" -eq 1 ]; then
+        "$DOCKER" tag "$ORIGIN_WRITER_ID" "$WRITER_IMAGE" || return 1
+        cp -p "$ORIGIN_ROLLBACK/compose-job.py" "$SCRIPT_DIR/compose-job.restore"
+    elif "$DOCKER" image inspect "$WRITER_IMAGE" >/dev/null 2>&1; then
+        "$DOCKER" image rm "$WRITER_IMAGE" >/dev/null 2>&1 || return 1
+        rm -f "$SCRIPT_DIR/compose-job.restore"
+    fi
+    cp -p "$ORIGIN_ROLLBACK/run-writer.sh" "$SCRIPT_DIR/run-writer.restore"
+    mv -f "$SCRIPT_DIR/run-writer.restore" "$SCRIPT_DIR/run-writer.sh" || return 1
+    if [ "$ORIGIN_WRITER_PRESENT" -eq 1 ]; then
+        mv -f "$SCRIPT_DIR/compose-job.restore" "$SCRIPT_DIR/compose-job.py" || return 1
+    else
+        rm -f "$SCRIPT_DIR/compose-job.py" || return 1
+    fi
+    compose up -d --no-deps --no-build web >/dev/null 2>&1 || return 1
+    restored_id=$(compose ps -q web 2>/dev/null | sed -n '1p')
+    [ -n "$restored_id" ] || return 1
+    restored=$("$DOCKER" inspect --format '{{.State.Running}} {{.State.OOMKilled}} {{.Image}}' "$restored_id" 2>/dev/null) || return 1
+    [ "$restored" = "true false $ORIGIN_WEB_ID" ] || return 1
+    curl -fsS -o /dev/null --max-time 10 "http://$WEB_HOST:$WEB_PORT/" || return 1
+    emit 'marker_recovery=rollback_passed database_untouched=yes'
+}
+
+baseline_kind() {
+    BASELINE_KIND=unknown
+    [ "$WEB_IMAGE" = "$EXPECTED_BASE_WEB_IMAGE" ] || return 0
+    id=$(compose ps -q web 2>/dev/null | sed -n '1p')
+    [ -n "$id" ] || return 0
+    cfg_image=$("$DOCKER" inspect --format '{{.Config.Image}}' "$id" 2>/dev/null || true)
+    running_id=$("$DOCKER" inspect --format '{{.Image}}' "$id" 2>/dev/null || true)
+    tagged_id=$("$DOCKER" image inspect --format '{{.Id}}' "$WEB_IMAGE" 2>/dev/null || true)
+    state=$("$DOCKER" inspect --format '{{.State.Running}} {{.State.OOMKilled}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id" 2>/dev/null || true)
+    [ "$cfg_image" = "$WEB_IMAGE" ] && [ -n "$running_id" ] && [ "$running_id" = "$tagged_id" ] || return 0
+    case "$state" in 'true false healthy'|'true false none') ;; *) return 0 ;; esac
+    if candidate_web_id=$("$DOCKER" image inspect --format '{{.Id}}' "$WEB_ARTIFACT" 2>/dev/null) && [ "$candidate_web_id" = "$running_id" ]; then
+        candidate_writer_id=$("$DOCKER" image inspect --format '{{.Id}}' "$WRITER_ARTIFACT" 2>/dev/null || true)
+        writer_tag_id=$("$DOCKER" image inspect --format '{{.Id}}' "$WRITER_IMAGE" 2>/dev/null || true)
+        runner_sha=$(sha256sum "$SCRIPT_DIR/run-writer.sh" 2>/dev/null | awk '{print $1}')
+        helper_sha=$(sha256sum "$SCRIPT_DIR/compose-job.py" 2>/dev/null | awk '{print $1}')
+        payload_runner_sha=$(sha256sum "$TMP/payload/run-writer.sh" | awk '{print $1}')
+        payload_helper_sha=$(sha256sum "$TMP/payload/compose-job.py" | awk '{print $1}')
+        if [ -n "$candidate_writer_id" ] && [ "$writer_tag_id" = "$candidate_writer_id" ] &&
+           [ "$runner_sha" = "$payload_runner_sha" ] && [ "$helper_sha" = "$payload_helper_sha" ]; then
+            BASELINE_KIND=candidate
+        fi
+    elif writer_tag_id=$("$DOCKER" image inspect --format '{{.Id}}' "$WRITER_IMAGE" 2>/dev/null) &&
+         candidate_writer_id=$("$DOCKER" image inspect --format '{{.Id}}' "$WRITER_ARTIFACT" 2>/dev/null) &&
+         [ "$writer_tag_id" = "$candidate_writer_id" ]; then
+        BASELINE_KIND=unknown
+    else
+        BASELINE_KIND=verified
+    fi
+}
+
+recover_existing_marker() {
+    [ "$BLOCKED_EXISTED" -eq 1 ] || return 0
+    active_writer=$($DOCKER ps -q --filter label=com.docker.compose.project=garmin-v43 --filter label=com.docker.compose.service=writer 2>/dev/null | sed -n '1p')
+    ACTIVE_JOB=no
+    [ -z "$active_writer" ] || ACTIVE_JOB=yes
+    [ -d /proc ] || fail 'process_table_unavailable_during_marker_recovery'
+    for process_cmdline in /proc/[0-9]*/cmdline; do
+        [ -r "$process_cmdline" ] || continue
+        process_args=$(tr '\000' ' ' <"$process_cmdline" 2>/dev/null || true)
+        case "$process_args" in
+            *nas-jobs.sh*sync*|*nas-jobs.sh*backup*|*backup.sh*) ACTIVE_JOB=yes ;;
+        esac
+    done
+    ORIGIN_TOKEN=''
+    marker_text=$(cat "$BLOCKED")
+    case "$marker_text" in
+        v45-release-*)
+            token=${marker_text#v45-release-}
+            if printf '%s\n' "$token" | grep -Eq '^[0-9]{8}T[0-9]{6}Z-[0-9]+$'; then ORIGIN_TOKEN=$token; fi
+            ;;
+    esac
+    if [ -z "$ORIGIN_TOKEN" ] && [ -d "$TARGET/rollback" ]; then
+        failed_snapshots=0
+        for candidate_dir in "$TARGET"/rollback/v45-data-consolidation-*; do
+            [ -d "$candidate_dir" ] || continue
+            candidate_token=${candidate_dir##*/v45-data-consolidation-}
+            candidate_report=$STAGE/v45-consolidation-$candidate_token.txt
+            [ -f "$candidate_report" ] || candidate_report=$PREVIOUS_STAGE/v45-consolidation-$candidate_token.txt
+            if [ -f "$candidate_report" ] && grep -q 'application_rollback_failed_manual_attention_required' "$candidate_report"; then
+                failed_snapshots=$((failed_snapshots + 1))
+                ORIGIN_TOKEN=$candidate_token
+            fi
+        done
+        [ "$failed_snapshots" -le 1 ] || fail 'multiple_unresolved_release_rollbacks'
+        if [ "$failed_snapshots" -eq 1 ]; then
+            ORIGIN_REPORT=$STAGE/v45-consolidation-$ORIGIN_TOKEN.txt
+            ORIGIN_ROLLBACK=$TARGET/rollback/v45-data-consolidation-$ORIGIN_TOKEN
+        fi
+    fi
+    if [ -n "$ORIGIN_TOKEN" ]; then
+        origin_pid=${ORIGIN_TOKEN##*-}
+        if [ "$origin_pid" != "$$" ] && kill -0 "$origin_pid" 2>/dev/null; then
+            [ -r "/proc/$origin_pid/cmdline" ] || fail 'marker_owner_process_status_unavailable'
+            origin_args=$(tr '\000' ' ' <"/proc/$origin_pid/cmdline" 2>/dev/null) || fail 'marker_owner_process_status_unavailable'
+            case "$origin_args" in *nas-v45-data-consolidation-apply.sh*) ACTIVE_JOB=yes ;; esac
+        fi
+    fi
+    if [ -n "$ORIGIN_TOKEN" ]; then
+        ORIGIN_REPORT=$STAGE/v45-consolidation-$ORIGIN_TOKEN.txt
+        [ -f "$ORIGIN_REPORT" ] || ORIGIN_REPORT=$PREVIOUS_STAGE/v45-consolidation-$ORIGIN_TOKEN.txt
+        ORIGIN_ROLLBACK=$TARGET/rollback/v45-data-consolidation-$ORIGIN_TOKEN
+    else
+        ORIGIN_REPORT=''
+        ORIGIN_ROLLBACK=''
+    fi
+    REPORT_STATE=unknown
+    if [ -n "$ORIGIN_REPORT" ] && [ -f "$ORIGIN_REPORT" ]; then
+        if grep -q 'application_rollback_failed_manual_attention_required' "$ORIGIN_REPORT"; then REPORT_STATE=rollback_failed
+        elif grep -q 'release=completed' "$ORIGIN_REPORT" && grep -q 'script_exit=0' "$ORIGIN_REPORT"; then REPORT_STATE=completed
+        else REPORT_STATE=incomplete; fi
+    fi
+    ROLLBACK_STATE=missing
+    if [ -n "$ORIGIN_ROLLBACK" ] && [ -e "$ORIGIN_ROLLBACK/rollback-state.txt" ]; then
+        if validate_origin_snapshot; then ROLLBACK_STATE=valid; else ROLLBACK_STATE=invalid; fi
+    fi
+    marker_mtime=$(stat -c %Y "$BLOCKED" 2>/dev/null) || fail 'blocked_marker_mtime_unavailable'
+    now_epoch=$(date +%s)
+    MARKER_AGE=$((now_epoch - marker_mtime))
+    [ "$MARKER_AGE" -ge 0 ] || MARKER_AGE=0
+    baseline_kind
+    RELEASE_MARKER_ACTION=$(python3 "$TMP/payload/release-marker.py" \
+        --marker yes --lock owned --active-job "$ACTIVE_JOB" --age-seconds "$MARKER_AGE" \
+        --baseline "$BASELINE_KIND" --rollback "$ROLLBACK_STATE" --report "$REPORT_STATE") ||
+        fail "blocked_marker_recovery_denied action=$RELEASE_MARKER_ACTION"
+    RECOVERY_ACTION=$RELEASE_MARKER_ACTION
+    RECOVERY_DIR=$STAGE/marker-recovery-$STAMP
+    mkdir -m 0700 "$RECOVERY_DIR"
+    cp -p "$BLOCKED" "$RECOVERY_DIR/blocked.original"
+    [ -z "$ORIGIN_REPORT" ] || [ ! -f "$ORIGIN_REPORT" ] || cp -p "$ORIGIN_REPORT" "$RECOVERY_DIR/origin-report.txt"
+    [ -z "$ORIGIN_ROLLBACK" ] || [ ! -f "$ORIGIN_ROLLBACK/rollback-state.txt" ] || cp -p "$ORIGIN_ROLLBACK/rollback-state.txt" "$RECOVERY_DIR/origin-rollback-state.txt"
+    {
+        printf 'marker_sha256=%s\n' "$(sha256sum "$BLOCKED" | awk '{print $1}')"
+        printf 'marker_stat=%s\n' "$(stat -c '%a:%u:%g:%Y' "$BLOCKED")"
+        printf 'marker_bytes=%s\nmarker_age_seconds=%s\n' "$MARKER_BYTES" "$MARKER_AGE"
+        printf 'lock=owned\nactive_writer=%s\nreport_state=%s\nrollback_state=%s\nbaseline=%s\naction=%s\n' \
+            "$ACTIVE_JOB" "$REPORT_STATE" "$ROLLBACK_STATE" "$BASELINE_KIND" "$RECOVERY_ACTION"
+        printf 'origin_token=%s\n' "${ORIGIN_TOKEN:-unknown}"
+        printf 'origin_report=%s\norigin_rollback=%s\n' "${ORIGIN_REPORT:-unavailable}" "${ORIGIN_ROLLBACK:-unavailable}"
+        printf 'created_utc=%s\n' "$(date -u +%FT%TZ)"
+    } >"$RECOVERY_DIR/recovery-evidence.txt"
+    chmod 0600 "$RECOVERY_DIR"/*
+    chown "$OPERATOR:$(id -gn "$OPERATOR")" "$RECOVERY_DIR" "$RECOVERY_DIR"/*
+    emit "blocked_marker_recovery=classified action=$RECOVERY_ACTION evidence=$(basename "$RECOVERY_DIR") baseline=$BASELINE_KIND report_state=$REPORT_STATE rollback_state=$ROLLBACK_STATE"
+    case "$RECOVERY_ACTION" in
+        stale_marker) : ;;
+        rollback_required)
+            [ "$ROLLBACK_STATE" = valid ] || fail 'rollback_snapshot_not_valid'
+            restore_origin_snapshot || { ROLLBACK_FAILED=1; fail 'origin_application_rollback_failed'; }
+            baseline_kind
+            [ "$BASELINE_KIND" = verified ] || { ROLLBACK_FAILED=1; fail 'origin_rollback_did_not_restore_v45_baseline'; }
+            ;;
+        already_completed)
+            SKIP_RELEASE=1
+            ;;
+        *) fail 'blocked_marker_state_not_recoverable' ;;
+    esac
+}
+
+replace_recovered_marker() {
+    [ "$BLOCKED_EXISTED" -eq 1 ] || return 0
+    [ "$RECOVERY_ACTION" = stale_marker ] || [ "$RECOVERY_ACTION" = rollback_required ] || return 1
+    printf '%s\n' "v45-release-$STAMP" >"$TMP/blocked.new"
+    chmod 0600 "$TMP/blocked.new"
+    mv -f "$TMP/blocked.new" "$BLOCKED"
+    OLD_MARKER_ARCHIVED=1
+    BLOCKED_CREATED=1
+    emit "blocked_marker_recovery=archived_and_replaced action=$RECOVERY_ACTION archive=$(basename "$RECOVERY_DIR")"
+}
+
+verify_writer_tls() {
+    STAGE_NAME=writer_tls_verify_full
+    TLS_PROBE=$(cat <<'PY'
+import os,sys
+from psycopg.conninfo import conninfo_to_dict
+from garmin_coverage import connect_verified
+try:
+ dsn=os.environ['SUPABASE_DATABASE_URL']; p=conninfo_to_dict(dsn)
+ if p.get('host')!='db': print('tls_probe=blocked host_mismatch'); sys.exit(31)
+ ca=p.get('sslrootcert') or '/etc/gch-ca/server.crt'
+ if not os.path.isfile(ca): print('tls_probe=blocked public_ca_missing'); sys.exit(32)
+ with connect_verified(dsn,connect_timeout=8) as c:
+  row=c.execute('SELECT ssl,version,current_database() FROM pg_stat_ssl JOIN pg_stat_activity USING(pid) WHERE pid=pg_backend_pid()').fetchone()
+  if not row or row[0] is not True: print('tls_probe=failed pg_stat_ssl_false'); sys.exit(33)
+  if row[2]!='postgres': print('tls_probe=failed database_identity_mismatch'); sys.exit(34)
+ print('tls_probe=passed verify_full=on host=db pg_stat_ssl=true public_ca_only=yes')
+except Exception as exc:
+ print('tls_probe=failed category='+type(exc).__name__); sys.exit(1)
+PY
+)
+    if compose --profile jobs run --rm --no-deps -T --entrypoint python writer -c "$TLS_PROBE" >"$TMP/tls.out" 2>"$TMP/tls.err"; then TLS_RC=0; else TLS_RC=$?; fi
+    TLS_LINE=$(grep -m 1 '^tls_probe=' "$TMP/tls.out" 2>/dev/null || true)
+    emit "${TLS_LINE:-tls_probe=failed category=$(python3 "$TMP/payload/compose-job.py" classify - <"$TMP/tls.err") exit=$TLS_RC}"
+    [ "$TLS_RC" -eq 0 ] && [ "$TLS_LINE" = 'tls_probe=passed verify_full=on host=db pg_stat_ssl=true public_ca_only=yes' ] || fail 'writer_tls_probe_failed'
+}
+
 finish() {
     rc=$?
     trap - 0 HUP INT TERM
@@ -152,11 +407,26 @@ finish() {
         if rollback_images; then emit 'recovery=application_rollback_passed_database_not_restored'
         else ROLLBACK_FAILED=1; emit 'recovery=application_rollback_failed_manual_attention_required'; fi
     fi
-    if [ "$BLOCKED_CREATED" -eq 1 ] && [ "$ROLLBACK_FAILED" -eq 0 ]; then
-        if rm -f "$BLOCKED"; then emit 'writer_block_marker=removed'
-        else rc=1; emit 'writer_block_marker=remove_failed_manual_attention_required'; fi
+    if [ "$SUCCESS" -eq 1 ]; then
+        if [ -e "$BLOCKED" ]; then
+            if rm -f "$BLOCKED"; then emit 'writer_block_marker=removed_after_verified_completion'
+            else rc=1; emit 'writer_block_marker=remove_failed_manual_attention_required'; fi
+        fi
     elif [ "$ROLLBACK_FAILED" -eq 1 ]; then
         emit "writer_block_marker=retained path=$BLOCKED; cron_jobs_remain_blocked_until_manual_recovery"
+    elif [ "$OLD_MARKER_ARCHIVED" -eq 1 ]; then
+        restore_tmp=$TARGET/.blocked-restore-$STAMP
+        if cp -p "$RECOVERY_DIR/blocked.original" "$restore_tmp" && mv -f "$restore_tmp" "$BLOCKED"; then
+            BLOCKED_CREATED=0
+            emit 'writer_block_marker=original_restored_after_aborted_release'
+        else
+            rm -f "$restore_tmp" 2>/dev/null || true
+            rc=1
+            emit 'writer_block_marker=original_restore_failed_manual_attention_required'
+        fi
+    elif [ "$BLOCKED_CREATED" -eq 1 ]; then
+        if rm -f "$BLOCKED"; then emit 'writer_block_marker=removed_after_aborted_release'
+        else rc=1; emit 'writer_block_marker=remove_failed_manual_attention_required'; fi
     fi
     if ! rm -rf "$TMP"; then rc=1; emit 'private_temp_cleanup=failed_manual_attention_required'; fi
     if [ "$rc" -eq 0 ] && [ "$SUCCESS" -eq 1 ]; then emit 'release=completed'; fi
@@ -171,7 +441,24 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 emit "start project=garmin-v43 scope=frontend_writer_only real_garmin_sync=one"
-[ ! -e "$BLOCKED" ] || fail 'existing_blocked_marker'
+[ -e "$LOCK" ] || fail 'shared_job_lock_missing'
+command -v flock >/dev/null 2>&1 || fail 'shared_job_lock_tool_missing'
+exec 9>>"$LOCK"
+flock -n 9 || fail 'shared_job_lock_busy'
+emit 'shared_job_lock=acquired'
+if [ -e "$BLOCKED" ] || [ -L "$BLOCKED" ]; then
+    [ -f "$BLOCKED" ] && [ ! -L "$BLOCKED" ] || fail 'blocked_marker_not_regular_file'
+    BLOCKED_EXISTED=1
+    MARKER_BYTES=$(wc -c <"$BLOCKED" | tr -d ' ')
+    [ "$MARKER_BYTES" -le 256 ] || fail 'blocked_marker_size_unexpected'
+    emit "existing_blocked_marker=preserved bytes=$MARKER_BYTES"
+else
+    printf '%s\n' "v45-release-$STAMP" >"$TMP/blocked.new"
+    chmod 0600 "$TMP/blocked.new"
+    mv "$TMP/blocked.new" "$BLOCKED"
+    BLOCKED_CREATED=1
+    emit 'writer_block_marker=created'
+fi
 
 STAGE_NAME=package_integrity
 actual=$(sha256sum "$PACKAGE" | awk '{print $1}')
@@ -180,11 +467,16 @@ tar -tf "$PACKAGE" >"$TMP/package-files.txt"
 grep -qx 'images.tar' "$TMP/package-files.txt" || fail 'package_missing_images'
 grep -qx 'run-writer.sh' "$TMP/package-files.txt" || fail 'package_missing_runner'
 grep -qx 'compose-job.py' "$TMP/package-files.txt" || fail 'package_missing_compose_helper'
-[ "$(wc -l <"$TMP/package-files.txt" | tr -d ' ')" = 3 ] || fail 'package_contains_unexpected_files'
+grep -qx 'release-marker.py' "$TMP/package-files.txt" || fail 'package_missing_release_marker_helper'
+[ "$(wc -l <"$TMP/package-files.txt" | tr -d ' ')" = 4 ] || fail 'package_contains_unexpected_files'
 mkdir "$TMP/payload"
 tar -xf "$PACKAGE" -C "$TMP/payload" || fail 'image_archive_extract_failed'
 actual=$(sha256sum "$TMP/payload/images.tar" | awk '{print $1}')
 [ "$actual" = "$EXPECTED_IMAGES_SHA" ] || fail 'images_sha256_mismatch'
+python3 - "$TMP/payload/release-marker.py" <<'PY' || fail 'release_marker_helper_invalid'
+import pathlib,sys
+compile(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'),sys.argv[1],'exec')
+PY
 
 STAGE_NAME=compose_and_service_identity
 compose --profile jobs config --format json >"$TMP/compose.json" 2>"$TMP/compose.err" || fail 'compose_config_failed'
@@ -246,6 +538,7 @@ WRITER_PRIVATE_KEY_MOUNT=$(awk -F= '$1=="WRITER_PRIVATE_KEY_MOUNT" {print $2}' "
 case "$WEB_IMAGE$WRITER_IMAGE$REST_IMAGE" in *[!A-Za-z0-9._/:@-]*|'') fail 'compose_image_reference_invalid' ;; esac
 emit "compose_project=garmin-v43 rest_image=$REST_IMAGE writer_service_profile=jobs writer_host=$WRITER_HOST writer_ca_mount=$WRITER_CA_MOUNT private_key_mount=$WRITER_PRIVATE_KEY_MOUNT dashboard_bind=$WEB_HOST:$WEB_PORT"
 [ "$WRITER_SSLMODE" = verify-full ] || fail 'writer_dsn_not_configured_verify_full'
+recover_existing_marker
 external_health_snapshot >"$TMP/external-before.txt"
 if ! external_health_valid "$TMP/external-before.txt"; then
     while IFS= read -r line; do emit "external_container_state=$line"; done <"$TMP/external-before.txt"
@@ -309,12 +602,6 @@ LAST_STATUS=$(awk '$2=="sync" {v=$1" "$3; for(i=1;i<=NF;i++) if($i~/^exit=/)v=v"
 emit "previous_sync_status=${LAST_STATUS:-unrecorded}"
 
 STAGE_NAME=lock_and_backup
-[ -e "$LOCK" ] || fail 'shared_job_lock_missing'
-exec 9>>"$LOCK"
-flock -n 9 || fail 'shared_job_lock_busy'
-printf '%s\n' "v45-release-$STAMP" >"$BLOCKED"
-chmod 0600 "$BLOCKED"
-BLOCKED_CREATED=1
 mkdir -m 0700 "$ROLLBACK"
 compose exec -T db psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SHOW server_version' >"$TMP/db-version.txt" || fail 'database_readonly_probe_failed'
 case "$(cat "$TMP/db-version.txt")" in 17.6*|17.6.*) ;; *) fail 'postgres_version_not_17_6' ;; esac
@@ -375,6 +662,31 @@ SQL
 DB_ID=$(compose ps -q db | sed -n '1p')
 BEFORE=$(inventory) || fail 'pre_sync_inventory_failed'
 emit "inventory_before=$BEFORE"
+replace_recovered_marker
+if [ "$SKIP_RELEASE" -eq 1 ]; then
+    STAGE_NAME=verify_previously_completed_release
+    verify_writer_tls
+    curl -fsS -o /dev/null --max-time 10 "http://$WEB_HOST:$WEB_PORT/" || fail 'completed_release_dashboard_check_failed'
+    curl -fsS -o /dev/null --max-time 10 "http://$WEB_HOST:$WEB_PORT/auth/v1/health" || fail 'completed_release_auth_check_failed'
+    AFTER=$(inventory) || fail 'completed_release_inventory_failed'
+    [ "$AFTER" = "$BEFORE" ] || fail 'completed_release_inventory_changed_without_sync'
+    [ "$(printf '%s' "$AFTER" | cut -d'|' -f1)" = "$(printf '%s' "$AFTER" | cut -d'|' -f2)" ] || fail 'completed_release_activity_ids_not_unique'
+    [ "$(sha256sum "$CRON" | awk '{print $1}')" = "$CRON_SHA" ] || fail 'cron_definition_changed'
+    external_health_snapshot >"$TMP/external-after.txt"
+    cmp -s "$TMP/external-before.txt" "$TMP/external-after.txt" || fail 'scout_or_home_assistant_state_changed'
+    external_health_valid "$TMP/external-after.txt" || fail 'scout_or_home_assistant_unhealthy_after_release'
+    "$DOCKER" stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}' >"$TMP/docker-stats-after.txt" 2>/dev/null || fail 'post_release_resource_sample_unavailable'
+    available=$(awk '$1=="MemAvailable:" {print $2}' /proc/meminfo)
+    [ "$available" -ge "$STOP_AVAILABLE_KIB" ] || fail 'memory_available_below_150MiB_after_release'
+    oom_after=$(awk '$1=="oom_kill" {print $2}' /proc/vmstat 2>/dev/null || echo 0)
+    [ "$oom_after" = "$oom_before" ] || fail 'host_oom_counter_increased'
+    swap_after=$(awk '$1=="SwapFree:" {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+    swap_growth=$((swap_before - swap_after))
+    [ "$swap_growth" -le 65536 ] || fail 'swap_growth_above_64MiB'
+    emit "release=already_completed_verified_no_garmin_replay inventory=$AFTER"
+    SUCCESS=1
+    exit 0
+fi
 
 STAGE_NAME=load_release_images
 "$DOCKER" load -i "$TMP/payload/images.tar" >"$TMP/image-load.out" 2>"$TMP/image-load.err" || fail 'docker_image_load_failed'
@@ -409,29 +721,7 @@ mv "$TMP/run-writer.new" "$SCRIPT_DIR/run-writer.sh"
 RUNNER_SAVED=1
 mv "$TMP/compose-job.new" "$SCRIPT_DIR/compose-job.py"
 
-STAGE_NAME=writer_tls_verify_full
-TLS_PROBE=$(cat <<'PY'
-import os,sys
-from psycopg.conninfo import conninfo_to_dict
-from garmin_coverage import connect_verified
-try:
- dsn=os.environ['SUPABASE_DATABASE_URL']; p=conninfo_to_dict(dsn)
- if p.get('host')!='db': print('tls_probe=blocked host_mismatch'); sys.exit(31)
- ca=p.get('sslrootcert') or '/etc/gch-ca/server.crt'
- if not os.path.isfile(ca): print('tls_probe=blocked public_ca_missing'); sys.exit(32)
- with connect_verified(dsn,connect_timeout=8) as c:
-  row=c.execute('SELECT ssl,version,current_database() FROM pg_stat_ssl JOIN pg_stat_activity USING(pid) WHERE pid=pg_backend_pid()').fetchone()
-  if not row or row[0] is not True: print('tls_probe=failed pg_stat_ssl_false'); sys.exit(33)
-  if row[2]!='postgres': print('tls_probe=failed database_identity_mismatch'); sys.exit(34)
- print('tls_probe=passed verify_full=on host=db pg_stat_ssl=true public_ca_only=yes')
-except Exception as exc:
- print('tls_probe=failed category='+type(exc).__name__); sys.exit(1)
-PY
-)
-if compose --profile jobs run --rm --no-deps -T --entrypoint python writer -c "$TLS_PROBE" >"$TMP/tls.out" 2>"$TMP/tls.err"; then TLS_RC=0; else TLS_RC=$?; fi
-TLS_LINE=$(grep -m 1 '^tls_probe=' "$TMP/tls.out" 2>/dev/null || true)
-emit "${TLS_LINE:-tls_probe=failed category=$(python3 "$TMP/payload/compose-job.py" classify - <"$TMP/tls.err") exit=$TLS_RC}"
-[ "$TLS_RC" -eq 0 ] && [ "$TLS_LINE" = 'tls_probe=passed verify_full=on host=db pg_stat_ssl=true public_ca_only=yes' ] || fail 'writer_tls_probe_failed'
+verify_writer_tls
 
 STAGE_NAME=single_controlled_garmin_sync
 available=$(awk '$1=="MemAvailable:" {print $2}' /proc/meminfo)
