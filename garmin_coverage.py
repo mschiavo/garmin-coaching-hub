@@ -14,8 +14,10 @@ import time
 from typing import Literal
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 from psycopg import sql
 from psycopg.types.json import Jsonb
+from requests.certs import where as requests_ca_bundle
 from requests import ConnectionError, Timeout
 
 SOURCES = {
@@ -33,6 +35,17 @@ RETRIABLE = {408, 429, 500, 502, 503, 504}
 LOCK = 340034
 ARCHIVE_LOCK = 340035
 retry_count = ContextVar("retry_count", default=0)
+
+
+def connect_verified(database_url, **kwargs):
+    """Require trusted CA and hostname verification for every writer connection."""
+    options = conninfo_to_dict(database_url or "")
+    sslmode = options.get("sslmode", kwargs.get("sslmode"))
+    if sslmode in {"disable", "allow", "prefer"}:
+        raise ValueError("Database TLS configuration must not permit unverified connections")
+    rootcert = options.get("sslrootcert") or kwargs.pop("sslrootcert", None) or requests_ca_bundle()
+    kwargs.pop("sslmode", None)
+    return psycopg.connect(database_url, sslmode="verify-full", sslrootcert=rootcert, **kwargs)
 
 
 @dataclass(frozen=True)
@@ -248,7 +261,7 @@ def attest(conn, day, source, reconciliation, observed, missing=0):
 
 @contextmanager
 def writer(database_url):
-    with psycopg.connect(database_url, sslmode="require", connect_timeout=15, autocommit=True) as conn:
+    with connect_verified(database_url, connect_timeout=15, autocommit=True) as conn:
         if not conn.execute("SELECT pg_try_advisory_lock(%s)", (LOCK,)).fetchone()[0]:
             raise RuntimeError("Import già in corso")
         yield conn, schema_version(conn)

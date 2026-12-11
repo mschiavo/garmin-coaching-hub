@@ -279,11 +279,11 @@ class Reliability(TestCase):
         with connect(LOCAL_DB) as first, connect(LOCAL_DB) as other:
             first.execute("SELECT pg_advisory_lock(%s)", (LOCK,))
             with patch("garmin_coverage.psycopg.connect", return_value=other):
-                with self.assertRaisesRegex(RuntimeError, "già in corso"), writer("synthetic"):
+                with self.assertRaisesRegex(RuntimeError, "già in corso"), writer("host=localhost dbname=postgres"):
                     pass
             first.execute("SELECT pg_advisory_unlock(%s)", (LOCK,))
         with connect(LOCAL_DB) as first, patch("garmin_coverage.psycopg.connect", return_value=first):
-            with self.assertRaisesRegex(RuntimeError, "synthetic"), writer("synthetic"):
+            with self.assertRaisesRegex(RuntimeError, "synthetic"), writer("host=localhost dbname=postgres"):
                 raise RuntimeError("synthetic")
         with connect(LOCAL_DB) as first:
             self.assertTrue(first.execute("SELECT pg_try_advisory_lock(%s)", (LOCK,)).fetchone()[0])
