@@ -14,7 +14,7 @@ DOCKER=/var/packages/ContainerManager/target/usr/bin/docker
 PACKAGE_NAME=v45-data-consolidation-payload.tar
 WEB_ARTIFACT=gch-v45-web:dc5994b
 WRITER_ARTIFACT=gch-v45-writer:dc5994b
-EXPECTED_PACKAGE_SHA=20713f378d9cbcd414c06012d9e59f8f5f3179648fdd376d6bb2562bc895f3cc
+EXPECTED_PACKAGE_SHA=0963d65bcac1e27a0fe76321e414ab3705f34a5634edffe49f19f569ff99c9b9
 EXPECTED_IMAGES_SHA=61f20094b7637f0312b07ec2afc484f64d7680a66da6f232ad15bdf1ceadf4f3
 MIN_AVAILABLE_KIB=307200
 STOP_AVAILABLE_KIB=153600
@@ -481,51 +481,15 @@ PY
 STAGE_NAME=compose_and_service_identity
 compose --profile jobs config --format json >"$TMP/compose.json" 2>"$TMP/compose.err" || fail 'compose_config_failed'
 chmod 0600 "$TMP/compose.json" "$TMP/compose.err"
-if python3 - "$TMP/compose.json" "$TMP/services.env" <<'PY'
-import json,sys
-from urllib.parse import parse_qs,urlsplit
-c=json.load(open(sys.argv[1],encoding='utf-8')); s=c.get('services',{})
-required={'db','auth','rest','api-gw','web','writer'}
-if not required.issubset(s): raise SystemExit(2)
-project=c.get('name')
-if project!='garmin-v43': raise SystemExit(3)
-rest=s['rest'].get('image','')
-if 'postgrest' not in rest.lower() or 'v16.6' not in rest: raise SystemExit(4)
-w=s['writer']; profiles=w.get('profiles',[])
-if 'jobs' not in profiles: raise SystemExit(5)
-volumes=w.get('volumes',[])
-if any('server.key' in str(v).lower() or '/tls' in str(v).lower() for v in volumes): raise SystemExit(6)
-ca=[v for v in volumes if isinstance(v,dict) and v.get('source')=='db-ca' and v.get('target')=='/etc/gch-ca' and v.get('read_only')]
-if len(ca)!=1 or len(volumes)!=1: raise SystemExit(7)
-env=w.get('environment') or {}; dsn=env.get('SUPABASE_DATABASE_URL','')
-if not dsn:
- for f in w.get('env_file',[]) or []:
-  p=f.get('path') if isinstance(f,dict) else f
-  if p and not p.startswith('/'): p='/volume1/docker/garmin-coaching-hub/stack/'+p
-  try:
-   for line in open(p,encoding='utf-8'):
-    if line.startswith('SUPABASE_DATABASE_URL='): dsn=line.split('=',1)[1].strip().strip('"\''); break
-  except OSError: pass
-  if dsn: break
-try:
- u=urlsplit(dsn); host=u.hostname or ''; mode=parse_qs(u.query).get('sslmode',[''])[0]
-except Exception: host=''; mode=''
-if host!='db': raise SystemExit(8)
-web_ports=s['web'].get('ports') or []
-published=any(isinstance(p,dict) and str(p.get('target'))=='8080' and
-             str(p.get('published'))=='8782' and p.get('host_ip')=='192.168.0.27'
-             for p in web_ports)
-if not published: raise SystemExit(9)
-def image(name): return s[name].get('image') or (project+'-'+name)
-with open(sys.argv[2],'w',encoding='ascii') as o:
- o.write('WEB_IMAGE='+image('web')+'\n')
- o.write('WRITER_IMAGE='+image('writer')+'\n')
- o.write('REST_IMAGE='+rest+'\n')
- o.write('WEB_HOST=192.168.0.27\nWEB_PORT=8782\n')
- o.write('WRITER_HOST='+host+'\nWRITER_SSLMODE='+mode+'\n')
- o.write('WRITER_CA_MOUNT=readonly\nWRITER_PRIVATE_KEY_MOUNT=no\n')
-PY
-then :; else CONTRACT_RC=$?; fail "compose_contract_failed_exit_$CONTRACT_RC"; fi
+if python3 "$TMP/payload/compose-job.py" contract "$STACK" \
+    <"$TMP/compose.json" >"$TMP/services.env" 2>"$TMP/contract.err"; then
+    chmod 0600 "$TMP/services.env" "$TMP/contract.err"
+else
+    CONTRACT_RC=$?
+    chmod 0600 "$TMP/services.env" "$TMP/contract.err"
+    while IFS= read -r contract_detail; do emit "compose_contract_detail=$contract_detail"; done <"$TMP/contract.err"
+    fail "compose_contract_failed_exit_$CONTRACT_RC"
+fi
 WEB_IMAGE=$(awk -F= '$1=="WEB_IMAGE" {print substr($0,index($0,"=")+1)}' "$TMP/services.env")
 WRITER_IMAGE=$(awk -F= '$1=="WRITER_IMAGE" {print substr($0,index($0,"=")+1)}' "$TMP/services.env")
 REST_IMAGE=$(awk -F= '$1=="REST_IMAGE" {print substr($0,index($0,"=")+1)}' "$TMP/services.env")

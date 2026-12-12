@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 
 def writer_image(config: dict, service_name: str) -> str:
@@ -50,9 +52,128 @@ def startup_category(stderr: str) -> str:
     return "compose_startup_unclassified"
 
 
+def _failure(code, reason):
+    return code, reason
+
+
+def validate_release_compose(config, compose_dir):
+    """Validate the release contract and return only non-secret service metadata."""
+    services = config.get("services", {})
+    required = {"db", "auth", "rest", "api-gw", "web", "writer"}
+    if not required.issubset(services):
+        return _failure(2, "required_service_missing")
+    project = config.get("name")
+    if project != "garmin-v43":
+        return _failure(3, "compose_project_mismatch")
+    rest = services["rest"].get("image", "")
+    if "postgrest" not in rest.lower() or "v16.6" not in rest:
+        return _failure(4, "postgrest_image_mismatch")
+
+    writer = services["writer"]
+    if "jobs" not in writer.get("profiles", []):
+        return _failure(5, "writer_jobs_profile_missing")
+    volumes = writer.get("volumes", [])
+    if any("server.key" in str(volume).lower() or "/tls" in str(volume).lower()
+           for volume in volumes):
+        return _failure(6, "writer_private_key_mount_forbidden")
+    ca_mounts = [volume for volume in volumes if isinstance(volume, dict)
+                 and volume.get("source") == "db-ca"
+                 and volume.get("target") == "/etc/gch-ca"
+                 and volume.get("read_only")]
+    if len(ca_mounts) != 1 or len(volumes) != 1:
+        details = []
+        for index, volume in enumerate(volumes):
+            if not isinstance(volume, dict):
+                details.append(f"mount_{index}=unparsed")
+                continue
+            target = str(volume.get("target", ""))
+            if re.search(r"(?i)(password|secret|token|key|credential)", target):
+                target = "[sensitive-target-suppressed]"
+            else:
+                target = re.sub(r"[^A-Za-z0-9_./-]", "?", target)
+            mount_type = re.sub(r"[^A-Za-z0-9_.-]", "?", str(volume.get("type", "unknown")))
+            details.append(
+                f"mount_{index}=type:{mount_type}"
+                f",target:{target or 'missing'}"
+                f",read_only:{str(bool(volume.get('read_only'))).lower()}"
+                f",db_ca_source:{str(volume.get('source') == 'db-ca').lower()}"
+            )
+        reason = (f"writer_volume_contract_failed volume_count={len(volumes)} "
+                  f"db_ca_readonly_mount_count={len(ca_mounts)} " + " ".join(details))
+        return _failure(7, reason.strip())
+
+    env = writer.get("environment") or {}
+    dsn = env.get("SUPABASE_DATABASE_URL", "")
+    if not dsn:
+        for env_file in writer.get("env_file", []) or []:
+            env_path = env_file.get("path") if isinstance(env_file, dict) else env_file
+            if not env_path:
+                continue
+            path = Path(env_path)
+            if not path.is_absolute():
+                path = compose_dir / path
+            try:
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("SUPABASE_DATABASE_URL="):
+                        dsn = line.split("=", 1)[1].strip().strip("\"'")
+                        break
+            except OSError:
+                continue
+            if dsn:
+                break
+    try:
+        parsed = urlsplit(dsn)
+        host = parsed.hostname or ""
+        sslmode = parse_qs(parsed.query).get("sslmode", [""])[0]
+    except Exception:
+        host, sslmode = "", ""
+    if host != "db":
+        return _failure(8, "writer_database_host_mismatch")
+
+    published = any(
+        isinstance(port, dict) and str(port.get("target")) == "8080"
+        and str(port.get("published")) == "8782" and port.get("host_ip") == "192.168.0.27"
+        for port in services["web"].get("ports", []) or []
+    )
+    if not published:
+        return _failure(9, "dashboard_lan_port_binding_mismatch")
+
+    def image(name):
+        return services[name].get("image") or f"{project}-{name}"
+
+    return 0, {
+        "WEB_IMAGE": image("web"),
+        "WRITER_IMAGE": image("writer"),
+        "REST_IMAGE": rest,
+        "WEB_HOST": "192.168.0.27",
+        "WEB_PORT": "8782",
+        "WRITER_HOST": host,
+        "WRITER_SSLMODE": sslmode,
+        "WRITER_CA_MOUNT": "readonly",
+        "WRITER_PRIVATE_KEY_MOUNT": "no",
+    }
+
+
+def release_contract_cli(compose_dir):
+    try:
+        config = json.load(sys.stdin)
+    except (json.JSONDecodeError, OSError):
+        print("compose_contract_error=invalid_rendered_json", file=sys.stderr)
+        return 1
+    code, result = validate_release_compose(config, compose_dir)
+    if code:
+        print(f"compose_contract_error={result}", file=sys.stderr)
+        return code
+    for key, value in result.items():
+        print(f"{key}={value}")
+    return 0
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["contract"] and len(sys.argv) == 3:
+        return release_contract_cli(Path(sys.argv[2]))
     if len(sys.argv) != 3 or sys.argv[1] not in {"image", "classify"}:
-        print("usage: compose-job.py image SERVICE | classify -", file=sys.stderr)
+        print("usage: compose-job.py image SERVICE | classify - | contract COMPOSE_DIR", file=sys.stderr)
         return 2
     if sys.argv[1] == "image":
         try:
