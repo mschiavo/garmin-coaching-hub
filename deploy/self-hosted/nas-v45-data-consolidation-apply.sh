@@ -79,21 +79,15 @@ compose_candidate() {
 }
 
 external_health_snapshot() {
-    for id in $("$DOCKER" ps -aq 2>/dev/null || true); do
-        name=$("$DOCKER" inspect --format '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##' || true)
-        lower=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
-        case "$lower" in *scout*|*homeassistant*|*home-assistant*|*home_assistant*)
-            "$DOCKER" inspect --format '{{.Id}}|{{.Name}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.OOMKilled}}' "$id" 2>/dev/null || true
-            ;;
-        esac
-    done | sort
+    python3 "$EXTERNAL_HEALTH_HELPER" snapshot "$DOCKER"
 }
 
 external_health_valid() {
-    file=$1
-    grep -qi 'scout' "$file" || return 1
-    grep -Eqi 'homeassistant|home-assistant|home_assistant' "$file" || return 1
-    awk -F'|' 'NF<5 || $3!="running" || ($4!="healthy" && $4!="none") || $5!="false" {bad=1} END{exit bad}' "$file"
+    python3 "$EXTERNAL_HEALTH_HELPER" validate "$1"
+}
+
+external_health_ids_unchanged() {
+    python3 "$EXTERNAL_HEALTH_HELPER" compare "$1" "$2"
 }
 
 run_writer_guarded() {
@@ -258,7 +252,7 @@ baseline_kind() {
     cfg_image=$("$DOCKER" inspect --format '{{.Config.Image}}' "$id" 2>/dev/null || true)
     running_id=$("$DOCKER" inspect --format '{{.Image}}' "$id" 2>/dev/null || true)
     tagged_id=$("$DOCKER" image inspect --format '{{.Id}}' "$WEB_IMAGE" 2>/dev/null || true)
-    state=$("$DOCKER" inspect --format '{{.State.Running}} {{.State.OOMKilled}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id" 2>/dev/null || true)
+    state=$(python3 "$EXTERNAL_HEALTH_HELPER" inspect-state "$DOCKER" "$id" 2>/dev/null || true)
     [ "$cfg_image" = "$WEB_IMAGE" ] && [ -n "$running_id" ] && [ "$running_id" = "$tagged_id" ] || return 0
     case "$state" in 'true false healthy'|'true false none') ;; *) return 0 ;; esac
     if candidate_web_id=$("$DOCKER" image inspect --format '{{.Id}}' "$WEB_ARTIFACT" 2>/dev/null) && [ "$candidate_web_id" = "$running_id" ]; then
@@ -574,7 +568,8 @@ grep -qx 'run-writer.sh' "$TMP/package-files.txt" || fail 'package_missing_runne
 grep -qx 'compose-job.py' "$TMP/package-files.txt" || fail 'package_missing_compose_helper'
 grep -qx 'release-marker.py' "$TMP/package-files.txt" || fail 'package_missing_release_marker_helper'
 grep -qx 'compose-v45-writer-ca.yaml' "$TMP/package-files.txt" || fail 'package_missing_writer_ca_overlay'
-[ "$(wc -l <"$TMP/package-files.txt" | tr -d ' ')" = 5 ] || fail 'package_contains_unexpected_files'
+grep -qx 'external-health.py' "$TMP/package-files.txt" || fail 'package_missing_external_health_helper'
+[ "$(wc -l <"$TMP/package-files.txt" | tr -d ' ')" = 6 ] || fail 'package_contains_unexpected_files'
 mkdir "$TMP/payload"
 tar -xf "$PACKAGE" -C "$TMP/payload" || fail 'image_archive_extract_failed'
 actual=$(sha256sum "$TMP/payload/images.tar" | awk '{print $1}')
@@ -587,7 +582,12 @@ python3 - "$TMP/payload/compose-job.py" <<'PY' || fail 'compose_job_helper_inval
 import pathlib,sys
 compile(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'),sys.argv[1],'exec')
 PY
+python3 - "$TMP/payload/external-health.py" <<'PY' || fail 'external_health_helper_invalid'
+import pathlib,sys
+compile(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'),sys.argv[1],'exec')
+PY
 CANDIDATE_OVERLAY=$TMP/payload/compose-v45-writer-ca.yaml
+EXTERNAL_HEALTH_HELPER=$TMP/payload/external-health.py
 [ "$(sha256sum "$CANDIDATE_OVERLAY" | awk '{print $1}')" = "$EXPECTED_OVERLAY_SHA" ] || fail 'writer_ca_overlay_sha256_mismatch'
 
 STAGE_NAME=compose_and_service_identity
@@ -645,19 +645,26 @@ if [ -e "$OVERLAY" ] || [ -L "$OVERLAY" ]; then
 else
     OVERLAY_EXISTED=0
 fi
-external_health_snapshot >"$TMP/external-before.txt"
-if ! external_health_valid "$TMP/external-before.txt"; then
-    while IFS= read -r line; do emit "external_container_state=$line"; done <"$TMP/external-before.txt"
+if ! external_health_snapshot >"$TMP/external-before.txt" 2>"$TMP/external-before-error.txt"; then
+    while IFS= read -r line; do [ -z "$line" ] || emit "$line"; done <"$TMP/external-before-error.txt"
+    fail 'external_container_snapshot_failed_before_release'
+fi
+chmod 0600 "$TMP/external-before.txt" "$TMP/external-before-error.txt"
+if ! external_health_valid "$TMP/external-before.txt" >"$TMP/external-before-summary.txt" 2>"$TMP/external-before-validation-error.txt"; then
+    while IFS= read -r line; do [ -z "$line" ] || emit "$line"; done <"$TMP/external-before-error.txt"
+    while IFS= read -r line; do [ -z "$line" ] || emit "$line"; done <"$TMP/external-before-validation-error.txt"
+    while IFS= read -r line; do [ -z "$line" ] || emit "external_container_state=$line"; done <"$TMP/external-before.txt"
     fail 'scout_or_home_assistant_health_not_verified'
 fi
+emit "$(cat "$TMP/external-before-summary.txt")"
 "$DOCKER" stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}' >"$TMP/docker-stats-before.txt" 2>/dev/null || fail 'container_resource_sample_unavailable'
-emit 'scout_analyzer_and_home_assistant=healthy_before_release'
+emit 'external_services=verified_before_release'
 
 STAGE_NAME=runtime_preflight
 for service in db auth rest api-gw web; do
     id=$(compose ps -q "$service" 2>/dev/null | sed -n '1p')
     [ -n "$id" ] || fail "service_${service}_container_missing"
-    state=$("$DOCKER" inspect --format '{{.State.Running}} {{.State.OOMKilled}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id")
+    state=$(python3 "$EXTERNAL_HEALTH_HELPER" inspect-state "$DOCKER" "$id")
     case "$state" in 'true false healthy'|'true false none') ;; *) fail "service_${service}_state=$state" ;; esac
 done
 compose up --help >"$TMP/compose-up-help.txt" 2>&1 || fail 'compose_up_help_unavailable'
@@ -787,9 +794,20 @@ if [ "$SKIP_RELEASE" -eq 1 ]; then
     [ "$AFTER" = "$BEFORE" ] || fail 'completed_release_inventory_changed_without_sync'
     [ "$(printf '%s' "$AFTER" | cut -d'|' -f1)" = "$(printf '%s' "$AFTER" | cut -d'|' -f2)" ] || fail 'completed_release_activity_ids_not_unique'
     [ "$(sha256sum "$CRON" | awk '{print $1}')" = "$CRON_SHA" ] || fail 'cron_definition_changed'
-    external_health_snapshot >"$TMP/external-after.txt"
-    cmp -s "$TMP/external-before.txt" "$TMP/external-after.txt" || fail 'scout_or_home_assistant_state_changed'
-    external_health_valid "$TMP/external-after.txt" || fail 'scout_or_home_assistant_unhealthy_after_release'
+    if ! external_health_snapshot >"$TMP/external-after.txt" 2>"$TMP/external-after-error.txt"; then
+        while IFS= read -r line; do [ -z "$line" ] || emit "$line"; done <"$TMP/external-after-error.txt"
+        fail 'external_container_snapshot_failed_after_release'
+    fi
+    chmod 0600 "$TMP/external-after.txt" "$TMP/external-after-error.txt"
+    if ! external_health_valid "$TMP/external-after.txt" >"$TMP/external-after-summary.txt" 2>"$TMP/external-after-validation-error.txt"; then
+        while IFS= read -r line; do [ -z "$line" ] || emit "$line"; done <"$TMP/external-after-validation-error.txt"
+        fail 'scout_or_home_assistant_unhealthy_after_release'
+    fi
+    external_health_ids_unchanged "$TMP/external-before.txt" "$TMP/external-after.txt" >"$TMP/external-identity-summary.txt" 2>"$TMP/external-identity-error.txt" || {
+        while IFS= read -r line; do [ -z "$line" ] || emit "$line"; done <"$TMP/external-identity-error.txt"
+        fail 'scout_or_home_assistant_container_recreated'
+    }
+    emit "$(cat "$TMP/external-identity-summary.txt")"
     "$DOCKER" stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}' >"$TMP/docker-stats-after.txt" 2>/dev/null || fail 'post_release_resource_sample_unavailable'
     available=$(awk '$1=="MemAvailable:" {print $2}' /proc/meminfo)
     [ "$available" -ge "$STOP_AVAILABLE_KIB" ] || fail 'memory_available_below_150MiB_after_release'
@@ -924,7 +942,7 @@ else
 fi
 WEB_ID=$(compose ps -q web | sed -n '1p')
 [ -n "$WEB_ID" ] || fail 'frontend_container_missing_after_promotion'
-state=$("$DOCKER" inspect --format '{{.State.Running}} {{.State.OOMKilled}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$WEB_ID")
+state=$(python3 "$EXTERNAL_HEALTH_HELPER" inspect-state "$DOCKER" "$WEB_ID")
 case "$state" in 'true false healthy'|'true false none') ;; *) fail 'frontend_health_failed_after_promotion' ;; esac
 command -v curl >/dev/null 2>&1 || fail 'curl_unavailable_for_dashboard_check'
 curl -fsS -o /dev/null --max-time 10 "http://$WEB_HOST:$WEB_PORT/" || fail 'dashboard_http_check_failed'
@@ -934,15 +952,21 @@ emit 'dashboard_http=200 auth_gateway_health=passed'
 STAGE_NAME=post_release_safety
 CRON_SHA_AFTER=$(sha256sum "$CRON" | awk '{print $1}')
 [ "$CRON_SHA_AFTER" = "$CRON_SHA" ] || fail 'cron_definition_changed'
-external_health_snapshot >"$TMP/external-after.txt"
-if ! cmp -s "$TMP/external-before.txt" "$TMP/external-after.txt"; then
-    while IFS= read -r line; do emit "external_container_state_after=$line"; done <"$TMP/external-after.txt"
-    fail 'scout_or_home_assistant_state_changed'
+if ! external_health_snapshot >"$TMP/external-after.txt" 2>"$TMP/external-after-error.txt"; then
+    while IFS= read -r line; do [ -z "$line" ] || emit "$line"; done <"$TMP/external-after-error.txt"
+    fail 'external_container_snapshot_failed_after_release'
 fi
-if ! external_health_valid "$TMP/external-after.txt"; then
+chmod 0600 "$TMP/external-after.txt" "$TMP/external-after-error.txt"
+if ! external_health_valid "$TMP/external-after.txt" >"$TMP/external-after-summary.txt" 2>"$TMP/external-after-validation-error.txt"; then
+    while IFS= read -r line; do [ -z "$line" ] || emit "$line"; done <"$TMP/external-after-validation-error.txt"
     while IFS= read -r line; do emit "external_container_state_after=$line"; done <"$TMP/external-after.txt"
     fail 'scout_or_home_assistant_unhealthy_after_release'
 fi
+external_health_ids_unchanged "$TMP/external-before.txt" "$TMP/external-after.txt" >"$TMP/external-identity-summary.txt" 2>"$TMP/external-identity-error.txt" || {
+    while IFS= read -r line; do [ -z "$line" ] || emit "$line"; done <"$TMP/external-identity-error.txt"
+    fail 'scout_or_home_assistant_container_recreated'
+}
+emit "$(cat "$TMP/external-identity-summary.txt")"
 "$DOCKER" stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}' >"$TMP/docker-stats-after.txt" 2>/dev/null || fail 'post_release_resource_sample_unavailable'
 oom_after=$(awk '$1=="oom_kill" {print $2}' /proc/vmstat 2>/dev/null || echo 0)
 [ "$oom_after" = "$oom_before" ] || fail 'host_oom_counter_increased'
