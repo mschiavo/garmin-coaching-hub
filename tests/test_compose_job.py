@@ -1,8 +1,11 @@
 import importlib.util
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
+from threading import Thread
 import tempfile
 import unittest
 
@@ -13,6 +16,93 @@ SPEC = importlib.util.spec_from_file_location("compose_job", MODULE_PATH)
 compose_job = importlib.util.module_from_spec(SPEC)
 assert SPEC and SPEC.loader
 SPEC.loader.exec_module(compose_job)
+
+
+class AuthGatewayHealthTests(unittest.TestCase):
+    def setUp(self):
+        self.anon_key = "synthetic-anon-key-for-health-tests"
+        self.status_without_key = 401
+        self.status_with_invalid_key = 401
+
+        test_case = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                supplied = self.headers.get("apikey", "")
+                if supplied == test_case.anon_key:
+                    status = 200
+                elif supplied:
+                    status = test_case.status_with_invalid_key
+                else:
+                    status = test_case.status_without_key
+                self.send_response(status)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = "http://127.0.0.1:%d/auth/v1/health" % self.server.server_port
+        self.temporary = tempfile.TemporaryDirectory()
+        self.env_file = Path(self.temporary.name) / ".env"
+        self.env_file.write_text("ANON_KEY=" + self.anon_key + "\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.temporary.cleanup()
+
+    def test_gateway_requires_key_and_valid_key_passes_without_logging_it(self):
+        code, result = compose_job.auth_gateway_health(self.url, self.env_file)
+        self.assertEqual(code, 0)
+        self.assertEqual(result, "auth_gateway_health=passed anonymous=401 invalid_apikey=401 authorized=200")
+        self.assertNotIn(self.anon_key, result)
+        cli = subprocess.run(
+            [sys.executable, str(MODULE_PATH), "auth-health", self.url, str(self.env_file)],
+            text=True, capture_output=True, check=True,
+        )
+        self.assertIn("anonymous=401 invalid_apikey=401 authorized=200", cli.stdout)
+        self.assertNotIn(self.anon_key, cli.stdout + cli.stderr)
+
+    def test_unprotected_health_route_is_not_accepted_as_gateway_auth_check(self):
+        self.status_without_key = 200
+        code, result = compose_job.auth_gateway_health(self.url, self.env_file)
+        self.assertEqual(code, 1)
+        self.assertIn("anonymous_request_not_rejected", result)
+
+    def test_invalid_key_response_must_be_401(self):
+        self.status_with_invalid_key = 403
+        code, result = compose_job.auth_gateway_health(self.url, self.env_file)
+        self.assertEqual(code, 1)
+        self.assertIn("invalid_apikey_not_rejected", result)
+
+    def test_configured_but_invalid_key_fails_authorized_probe(self):
+        self.env_file.write_text("ANON_KEY=stale-or-invalid-key\n", encoding="utf-8")
+        code, result = compose_job.auth_gateway_health(self.url, self.env_file)
+        self.assertEqual(code, 1)
+        self.assertIn("authorized_health_request_failed", result)
+
+    def test_gateway_unreachable_fails_closed(self):
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        code, result = compose_job.auth_gateway_health(
+            "http://127.0.0.1:%d/auth/v1/health" % port, self.env_file,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("gateway_unreachable", result)
+
+    def test_missing_ambiguous_or_malformed_anon_key_fails_closed(self):
+        for contents in ("", "ANON_KEY=one\nANON_KEY=two\n", "ANON_KEY=bad key\n"):
+            with self.subTest(contents=contents):
+                self.env_file.write_text(contents, encoding="utf-8")
+                code, result = compose_job.auth_gateway_health(self.url, self.env_file)
+                self.assertEqual(code, 1)
+                self.assertIn("anon_key_unavailable_or_invalid", result)
 
 
 class ComposeJobTests(unittest.TestCase):

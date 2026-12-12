@@ -8,6 +8,8 @@ import re
 import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 
 def writer_image(config: dict, service_name: str) -> str:
@@ -51,6 +53,66 @@ def startup_category(stderr: str) -> str:
     if "build" in value and any(token in value for token in ("required", "not supported", "failed")):
         return "writer_build_unavailable"
     return "compose_startup_unclassified"
+
+
+def _read_anon_key(env_file: Path) -> str:
+    values = []
+    try:
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            if line.startswith("ANON_KEY="):
+                value = line.split("=", 1)[1]
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                    value = value[1:-1]
+                values.append(value)
+    except OSError:
+        raise ValueError("anon_key_source_unavailable")
+    if len(values) != 1 or not values[0]:
+        raise ValueError("anon_key_missing_or_ambiguous")
+    key = values[0]
+    if len(key) > 4096 or not key.isascii() or any(ord(char) < 33 or ord(char) > 126 for char in key):
+        raise ValueError("anon_key_format_invalid")
+    return key
+
+
+def _http_status(url: str, api_key: str = ""):
+    headers = {"apikey": api_key} if api_key else {}
+    request = Request(url, headers=headers, method="GET")
+    try:
+        with urlopen(request, timeout=8) as response:
+            return response.status, ""
+    except HTTPError as error:
+        return error.code, ""
+    except (URLError, OSError, TimeoutError):
+        return None, "gateway_unreachable"
+
+
+def auth_gateway_health(url: str, env_file: Path):
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return 1, "auth_gateway_health=failed reason=health_url_invalid"
+        key = _read_anon_key(env_file)
+    except (ValueError, TypeError):
+        return 1, "auth_gateway_health=failed reason=anon_key_unavailable_or_invalid"
+
+    anonymous_status, error = _http_status(url)
+    if error:
+        return 1, "auth_gateway_health=failed reason=" + error
+    if anonymous_status != 401:
+        return 1, "auth_gateway_health=failed reason=anonymous_request_not_rejected"
+
+    invalid_status, error = _http_status(url, "gch-invalid-health-probe-key")
+    if error:
+        return 1, "auth_gateway_health=failed reason=" + error
+    if invalid_status != 401:
+        return 1, "auth_gateway_health=failed reason=invalid_apikey_not_rejected"
+
+    authorized_status, error = _http_status(url, key)
+    if error:
+        return 1, "auth_gateway_health=failed reason=" + error
+    if authorized_status != 200:
+        return 1, "auth_gateway_health=failed reason=authorized_health_request_failed"
+    return 0, "auth_gateway_health=passed anonymous=401 invalid_apikey=401 authorized=200"
 
 
 def _failure(code, reason):
@@ -236,6 +298,10 @@ def release_contract_cli(compose_dir):
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["auth-health"] and len(sys.argv) == 4:
+        code, result = auth_gateway_health(sys.argv[2], Path(sys.argv[3]))
+        print(result, file=sys.stderr if code else sys.stdout)
+        return code
     if sys.argv[1:2] == ["contract"] and len(sys.argv) == 3:
         return release_contract_cli(Path(sys.argv[2]))
     if sys.argv[1:2] == ["baseline"] and len(sys.argv) == 2:
@@ -251,7 +317,7 @@ def main() -> int:
         print(f"compose_baseline={result}")
         return 0
     if len(sys.argv) != 3 or sys.argv[1] not in {"image", "classify"}:
-        print("usage: compose-job.py image SERVICE | classify - | baseline | contract COMPOSE_DIR", file=sys.stderr)
+        print("usage: compose-job.py image SERVICE | classify - | baseline | contract COMPOSE_DIR | auth-health URL ENV_FILE", file=sys.stderr)
         return 2
     if sys.argv[1] == "image":
         try:

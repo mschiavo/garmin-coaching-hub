@@ -26,7 +26,7 @@ if [ "$SIMULATION" = 1 ]; then
     EXPECTED_OVERLAY_SHA=${GCH_SIM_OVERLAY_SHA256:-}
     CRON=$SIM_BASE/cron/garmin-coaching-hub
     FAIL_POINT=${GCH_SIM_FAIL_POINT:-none}
-    case "$FAIL_POINT" in none|before_promotion|after_promotion) ;; *) echo 'blocked=simulation_fail_point_invalid'; exit 2 ;; esac
+    case "$FAIL_POINT" in none|before_promotion|after_promotion|frontend_unavailable) ;; *) echo 'blocked=simulation_fail_point_invalid'; exit 2 ;; esac
     for digest in "$EXPECTED_PACKAGE_SHA" "$EXPECTED_IMAGES_SHA" "$EXPECTED_OVERLAY_SHA"; do
         printf '%s\n' "$digest" | grep -Eq '^[0-9a-f]{64}$' || { echo 'blocked=simulation_artifact_digest_invalid'; exit 2; }
     done
@@ -40,7 +40,7 @@ else
     PROJECT=garmin-v43
     WEB_ARTIFACT=gch-v45-web:dc5994b
     WRITER_ARTIFACT=gch-v45-writer:dc5994b
-    EXPECTED_PACKAGE_SHA=3cbf83b1cddaca1f8c2d50674cb5397c3eb2a957e334c33b66672981a0058601
+    EXPECTED_PACKAGE_SHA=5be2929f6bfbed89b4fd79227b2373a9787e455f186a877009148c1fb32e3626
     EXPECTED_IMAGES_SHA=61f20094b7637f0312b07ec2afc484f64d7680a66da6f232ad15bdf1ceadf4f3
     EXPECTED_OVERLAY_SHA=d8349d83770ee0558d3ca9db9267240b48ca0470da83a1486082bddee738eec9
     OPERATOR=${SUDO_USER:-slave}
@@ -114,6 +114,17 @@ external_health_valid() {
 
 external_health_ids_unchanged() {
     python3 "$EXTERNAL_HEALTH_HELPER" compare "$1" "$2"
+}
+
+auth_gateway_health_check() {
+    auth_health_url=$1
+    if python3 "$TMP/payload/compose-job.py" auth-health "$auth_health_url" "$STACK/.env" \
+        >"$TMP/auth-health.out" 2>"$TMP/auth-health.err"; then
+        while IFS= read -r auth_health_line; do [ -z "$auth_health_line" ] || emit "$auth_health_line"; done <"$TMP/auth-health.out"
+        return 0
+    fi
+    while IFS= read -r auth_health_line; do [ -z "$auth_health_line" ] || emit "$auth_health_line"; done <"$TMP/auth-health.err"
+    return 1
 }
 
 run_writer_guarded() {
@@ -723,6 +734,8 @@ emit "compose_candidate=validated rest_image=$REST_IMAGE writer_service_profile=
 [ "$WRITER_SSLMODE" = verify-full ] && [ "$WRITER_TLS_ENFORCEMENT" = connect_verified ] &&
     [ "$WRITER_CA_PATH" = /etc/gch-ca/server.crt ] || fail 'writer_candidate_tls_contract_mismatch'
 [ "$WRITER_TIMEZONE" = Europe/Rome ] || fail 'writer_application_timezone_contract_mismatch'
+STAGE_NAME=auth_gateway_preflight
+auth_gateway_health_check "http://$WEB_HOST:$WEB_PORT/auth/v1/health" || fail 'auth_gateway_health_preflight_failed'
 if [ -e "$OVERLAY" ] || [ -L "$OVERLAY" ]; then
     [ -f "$OVERLAY" ] && [ ! -L "$OVERLAY" ] || fail 'installed_writer_overlay_not_regular_file'
     [ "$(sha256sum "$OVERLAY" | awk '{print $1}')" = "$EXPECTED_OVERLAY_SHA" ] || fail 'installed_writer_overlay_conflicts_with_release'
@@ -876,7 +889,7 @@ if [ "$SKIP_RELEASE" -eq 1 ]; then
     STAGE_NAME=verify_previously_completed_release
     verify_writer_tls
     curl -fsS -o /dev/null --max-time 10 "http://$WEB_HOST:$WEB_PORT/" || fail 'completed_release_dashboard_check_failed'
-    curl -fsS -o /dev/null --max-time 10 "http://$WEB_HOST:$WEB_PORT/auth/v1/health" || fail 'completed_release_auth_check_failed'
+    auth_gateway_health_check "http://$WEB_HOST:$WEB_PORT/auth/v1/health" || fail 'completed_release_auth_check_failed'
     AFTER=$(inventory) || fail 'completed_release_inventory_failed'
     [ "$AFTER" = "$BEFORE" ] || fail 'completed_release_inventory_changed_without_sync'
     [ "$(printf '%s' "$AFTER" | cut -d'|' -f1)" = "$(printf '%s' "$AFTER" | cut -d'|' -f2)" ] || fail 'completed_release_activity_ids_not_unique'
@@ -1034,13 +1047,16 @@ fi
 if [ "$SIMULATION" = 1 ] && [ "$FAIL_POINT" = after_promotion ]; then
     fail 'simulation_injected_after_frontend_promotion'
 fi
+if [ "$SIMULATION" = 1 ] && [ "$FAIL_POINT" = frontend_unavailable ]; then
+    compose stop web >/dev/null 2>&1 || fail 'simulation_frontend_unavailable_injection_failed'
+fi
 WEB_ID=$(compose ps -q web | sed -n '1p')
 [ -n "$WEB_ID" ] || fail 'frontend_container_missing_after_promotion'
 state=$(python3 "$EXTERNAL_HEALTH_HELPER" inspect-state "$DOCKER" "$WEB_ID")
 case "$state" in 'true false healthy'|'true false none') ;; *) fail 'frontend_health_failed_after_promotion' ;; esac
 command -v curl >/dev/null 2>&1 || fail 'curl_unavailable_for_dashboard_check'
 curl -fsS -o /dev/null --max-time 10 "http://$WEB_HOST:$WEB_PORT/" || fail 'dashboard_http_check_failed'
-curl -fsS -o /dev/null --max-time 10 "http://$WEB_HOST:$WEB_PORT/auth/v1/health" || fail 'auth_gateway_health_failed'
+auth_gateway_health_check "http://$WEB_HOST:$WEB_PORT/auth/v1/health" || fail 'auth_gateway_health_failed'
 emit 'dashboard_http=200 auth_gateway_health=passed'
 
 STAGE_NAME=post_release_safety

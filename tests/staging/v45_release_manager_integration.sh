@@ -82,6 +82,7 @@ cat >"$GATEWAY_CONTEXT/gateway.conf" <<'EOF'
 server {
  listen 8000;
  location /auth/v1/ {
+  if ($http_apikey != "synthetic-gch-anon-health-key") { return 401; }
   proxy_pass http://auth:9999/;
   proxy_set_header apikey $http_apikey;
   proxy_set_header Authorization $http_authorization;
@@ -159,6 +160,9 @@ make_compose() {
 30 2 * * * root $stack/source/deploy/self-hosted/nas-jobs.sh sync
 30 5 * * * root $stack/source/deploy/self-hosted/nas-jobs.sh backup
 EOF
+    printf '%s\n' 'ANON_KEY=synthetic-gch-anon-health-key' >"$stack/.env"
+    chmod 0600 "$stack/.env"
+    sha256sum "$sim_base/cron/garmin-coaching-hub" | awk '{print $1}' >"$sim_base/cron.sha256"
     cp "$REPO/deploy/self-hosted/nas-v45-data-consolidation-apply.sh" "$stack/nas-v45-data-consolidation-apply.sh"
     cp "$REPO/deploy/self-hosted/run-writer.sh" "$stack/source/deploy/self-hosted/run-writer.sh"
     cp "$REPO/deploy/self-hosted/compose-job.py" "$stack/source/deploy/self-hosted/compose-job.py"
@@ -439,7 +443,7 @@ run_scenario() {
     auth_ready=0
     i=0
     while [ "$i" -lt 30 ]; do
-        if curl -fsS --max-time 2 http://web:8080/auth/v1/health >/dev/null 2>&1; then auth_ready=1; break; fi
+        if curl -fsS --max-time 2 -H 'apikey: synthetic-gch-anon-health-key' http://web:8080/auth/v1/health >/dev/null 2>&1; then auth_ready=1; break; fi
         i=$((i + 1)); sleep 1
     done
     if [ "$auth_ready" -ne 1 ]; then
@@ -479,18 +483,27 @@ run_scenario() {
         grep -q 'writer_sync=passed exit=0' "$stage/last-apply-output.txt"
         grep -q 'inventory_before=1|1|1|0|0' "$stage/last-apply-output.txt"
         grep -Fq 'inventory_after=2|2|2|2|' "$stage/last-apply-output.txt"
+        [ "$(sha256sum "$base/stack/source/deploy/self-hosted/run-writer.sh" | awk '{print $1}')" = "$(sha256sum "$stage/run-writer.sh" | awk '{print $1}')" ]
+        [ "$(sha256sum "$base/stack/compose.v45-writer-ca.yaml" | awk '{print $1}')" = "$overlay_sha" ]
+        [ "$(sha256sum "$sim_base/cron/garmin-coaching-hub" | awk '{print $1}')" = "$(cat "$sim_base/cron.sha256")" ]
         curl -fsS --max-time 10 http://web:8080/ | grep -q 'V4.5 consolidated'
         assert_clean_external "$project"
-        echo "scenario=$id result=full_apply_passed marker=closed writer_overlay=persisted database_inventory=2|2|2|1"
+        echo "scenario=$id result=full_apply_passed marker=closed writer_runner=candidate writer_overlay=persisted cron=unchanged database_inventory=2|2|2|1"
     else
         if run_apply "$stage" "$failpoint"; then echo "scenario=$id unexpected_apply_success"; return 1; else rc=$?; fi
         [ "$rc" -ne 0 ]
+        case "$failpoint" in
+            after_promotion) grep -q 'reason=simulation_injected_after_frontend_promotion' "$stage/last-apply-output.txt" ;;
+            frontend_unavailable) grep -q 'reason=frontend_container_missing_after_promotion' "$stage/last-apply-output.txt" ;;
+            before_promotion) grep -q 'reason=simulation_injected_before_frontend_promotion' "$stage/last-apply-output.txt" ;;
+        esac
         grep -q 'recovery=application_rollback_passed_database_not_restored' "$stage/last-apply-output.txt"
         grep -q 'script_exit=1 report=' "$stage/last-apply-output.txt"
         grep -q 'writer_block_marker=removed_after_aborted_release' "$stage/last-apply-output.txt"
         [ ! -e "$base/blocked" ]
         [ ! -e "$base/stack/compose.v45-writer-ca.yaml" ]
         [ "$(sha256sum "$base/stack/source/deploy/self-hosted/run-writer.sh" | awk '{print $1}')" = "$baseline_runner_sha" ]
+        [ "$(sha256sum "$sim_base/cron/garmin-coaching-hub" | awk '{print $1}')" = "$(cat "$sim_base/cron.sha256")" ]
         [ "$(docker image inspect --format '{{.Id}}' "$writer_base")" = "$expected_old_writer_id" ]
         restored_id=$(docker inspect --format '{{.Image}}' "${project}-web-1")
         [ "$restored_id" = "$expected_old_id" ]
@@ -504,8 +517,11 @@ run_scenario() {
         run_apply "$stage" none
         grep -q 'release=completed' "$stage/last-apply-output.txt"
         [ ! -e "$base/blocked" ]
+        [ "$(sha256sum "$base/stack/source/deploy/self-hosted/run-writer.sh" | awk '{print $1}')" = "$(sha256sum "$stage/run-writer.sh" | awk '{print $1}')" ]
+        [ "$(sha256sum "$base/stack/compose.v45-writer-ca.yaml" | awk '{print $1}')" = "$overlay_sha" ]
+        [ "$(sha256sum "$sim_base/cron/garmin-coaching-hub" | awk '{print $1}')" = "$(cat "$sim_base/cron.sha256")" ]
         curl -fsS --max-time 10 http://web:8080/ | grep -q 'V4.5 consolidated'
-        echo "scenario=$id retry_after_rollback=passed"
+        echo "scenario=$id retry_after_rollback=passed writer_runner=candidate overlay=persisted cron=unchanged"
     fi
     docker network disconnect "${project}_default" "$RUNNER_NAME" 2>/dev/null || true
     docker compose --project-name "$project" --project-directory "$base/stack" --file "$base/stack/compose.yaml" down --volumes --remove-orphans >/dev/null
@@ -528,7 +544,7 @@ EOF
 cleanup_rehearsal() {
     rc=$?
     trap - EXIT HUP INT TERM
-    for scenario in success rollback-after-promotion pre-promotion-failure; do
+    for scenario in success rollback-after-promotion frontend-unavailable pre-promotion-failure; do
         id=$scenario-$RUN_TOKEN
         project=gch-v45-$id
         stack=$SIM_ROOT/$id/target/stack
@@ -557,16 +573,18 @@ if [ -n "${GCH_REHEARSAL_ONLY:-}" ]; then
     case "$GCH_REHEARSAL_ONLY" in
         success) run_scenario success none 1 ;;
         rollback) run_scenario rollback-after-promotion after_promotion 0 ;;
+        frontend) run_scenario frontend-unavailable frontend_unavailable 0 ;;
         prepromotion) run_scenario pre-promotion-failure before_promotion 0 ;;
         *) echo 'rehearsal_scenario_invalid' >&2; exit 2 ;;
     esac
 else
     run_scenario success none 1
     run_scenario rollback-after-promotion after_promotion 0
+    run_scenario frontend-unavailable frontend_unavailable 0
     run_scenario pre-promotion-failure before_promotion 0
 fi
 if [ -n "${GCH_REHEARSAL_ONLY:-}" ]; then
     echo "release_manager_integration_scenario=${GCH_REHEARSAL_ONLY} completed real_garmin=no production=no"
 else
-    echo 'release_manager_integration=passed success=1 post_promotion_rollback=1 pre_promotion_failure=1 retry=passed real_garmin=no production=no'
+    echo 'release_manager_integration=passed success=1 post_promotion_rollback=2 pre_promotion_failure=1 retry=passed real_garmin=no production=no'
 fi
