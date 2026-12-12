@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -62,7 +63,9 @@ def _validate_baseline_identity(config):
     if not required.issubset(services):
         return _failure(2, "required_service_missing")
     project = config.get("name")
-    if project != "garmin-v43":
+    simulation = os.environ.get("GCH_RELEASE_SIMULATION") == "1"
+    expected_project = os.environ.get("GCH_SIMULATION_PROJECT", "") if simulation else "garmin-v43"
+    if not expected_project or project != expected_project:
         return _failure(3, "compose_project_mismatch")
     rest = services["rest"].get("image", "")
     if "postgrest" not in rest.lower() or "v16.6" not in rest:
@@ -75,9 +78,11 @@ def _validate_baseline_identity(config):
     if any("server.key" in str(volume).lower() or "/tls" in str(volume).lower()
            for volume in volumes):
         return _failure(6, "writer_private_key_mount_forbidden")
+    expected_web_host = os.environ.get("GCH_SIM_WEB_PUBLISHED_HOST", "192.168.0.27") if simulation else "192.168.0.27"
+    expected_web_port = os.environ.get("GCH_SIM_WEB_PUBLISHED_PORT", "8782") if simulation else "8782"
     published = any(
         isinstance(port, dict) and str(port.get("target")) == "8080"
-        and str(port.get("published")) == "8782" and port.get("host_ip") == "192.168.0.27"
+        and str(port.get("published")) == expected_web_port and port.get("host_ip") == expected_web_host
         for port in services["web"].get("ports", []) or []
     )
     if not published:
@@ -127,7 +132,11 @@ def validate_release_compose(config, compose_dir):
                   f"db_ca_readonly_mount_count={len(ca_mounts)} " + " ".join(details))
         return _failure(7, reason.strip())
     ca_volume_spec = (config.get("volumes") or {}).get("db-ca") or {}
-    if not ca_volume_spec.get("external") or ca_volume_spec.get("name") != "garmin-v43_db-ca-v45-consolidation":
+    expected_ca_volume = (
+        os.environ.get("GCH_SIM_CA_VOLUME", "") if os.environ.get("GCH_RELEASE_SIMULATION") == "1"
+        else "garmin-v43_db-ca-v45-consolidation"
+    )
+    if not expected_ca_volume or not ca_volume_spec.get("external") or ca_volume_spec.get("name") != expected_ca_volume:
         return _failure(10, "candidate_ca_volume_identity_mismatch")
 
     env = writer.get("environment") or {}
@@ -184,8 +193,8 @@ def validate_release_compose(config, compose_dir):
         "WEB_IMAGE": image("web"),
         "WRITER_IMAGE": image("writer"),
         "REST_IMAGE": rest,
-        "WEB_HOST": "192.168.0.27",
-        "WEB_PORT": "8782",
+        "WEB_HOST": (os.environ.get("GCH_SIM_WEB_HOST", "") if os.environ.get("GCH_RELEASE_SIMULATION") == "1" else "192.168.0.27"),
+        "WEB_PORT": (os.environ.get("GCH_SIM_WEB_PORT", "") if os.environ.get("GCH_RELEASE_SIMULATION") == "1" else "8782"),
         "WRITER_HOST": host,
         "WRITER_SSLMODE": "verify-full",
         "WRITER_TLS_ENFORCEMENT": "connect_verified",

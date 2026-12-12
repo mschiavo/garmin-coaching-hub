@@ -2,24 +2,56 @@
 # One authorized, rollback-capable V4.5 consolidation release and one Garmin sync.
 set -eu
 umask 077
-export PATH=/var/packages/ContainerManager/target/usr/bin:/usr/syno/bin:/usr/bin:/bin
+SIMULATION=${GCH_RELEASE_SIMULATION:-0}
+if [ "$SIMULATION" = 1 ]; then
+    SIM_ID=${GCH_SIMULATION_ID:-}
+    SIM_PROJECT=${GCH_SIMULATION_PROJECT:-}
+    SIM_ROOT=/tmp/gch-v45-release-rehearsal
+    printf '%s\n' "$SIM_ID" | grep -Eq '^[a-z0-9][a-z0-9-]{0,39}$' || { echo 'blocked=simulation_id_invalid'; exit 2; }
+    [ "$SIM_PROJECT" = "gch-v45-$SIM_ID" ] || { echo 'blocked=simulation_project_invalid'; exit 2; }
+    SIM_BASE=$SIM_ROOT/$SIM_ID
+    TARGET=$SIM_BASE/target
+    OPHOME=$SIM_BASE/home
+    STAGE=$OPHOME/.gch-v43-deploy/$SIM_ID
+    OPERATOR=root
+    DOCKER=/usr/local/bin/docker
+    PROJECT=$SIM_PROJECT
+    WEB_ARTIFACT=${GCH_SIM_WEB_ARTIFACT:-}
+    WRITER_ARTIFACT=${GCH_SIM_WRITER_ARTIFACT:-}
+    EXPECTED_PACKAGE_SHA=${GCH_SIM_PACKAGE_SHA256:-}
+    EXPECTED_IMAGES_SHA=${GCH_SIM_IMAGES_SHA256:-}
+    EXPECTED_OVERLAY_SHA=${GCH_SIM_OVERLAY_SHA256:-}
+    CRON=$SIM_BASE/cron/garmin-coaching-hub
+    FAIL_POINT=${GCH_SIM_FAIL_POINT:-none}
+    case "$FAIL_POINT" in none|before_promotion|after_promotion) ;; *) echo 'blocked=simulation_fail_point_invalid'; exit 2 ;; esac
+    for digest in "$EXPECTED_PACKAGE_SHA" "$EXPECTED_IMAGES_SHA" "$EXPECTED_OVERLAY_SHA"; do
+        printf '%s\n' "$digest" | grep -Eq '^[0-9a-f]{64}$' || { echo 'blocked=simulation_artifact_digest_invalid'; exit 2; }
+    done
+    case "$WEB_ARTIFACT$WRITER_ARTIFACT" in *[!A-Za-z0-9._:/-]*|'') echo 'blocked=simulation_image_reference_invalid'; exit 2 ;; esac
+    [ -d "$TARGET" ] && [ ! -L "$TARGET" ] && [ -d "$STAGE" ] && [ ! -L "$STAGE" ] || { echo 'blocked=simulation_root_missing_or_symlink'; exit 2; }
+    export PATH=/usr/local/bin:/usr/bin:/bin
+else
+    [ "$SIMULATION" = 0 ] || { echo 'blocked=simulation_mode_invalid'; exit 2; }
+    TARGET=/volume1/docker/garmin-coaching-hub
+    DOCKER=/var/packages/ContainerManager/target/usr/bin/docker
+    PROJECT=garmin-v43
+    WEB_ARTIFACT=gch-v45-web:dc5994b
+    WRITER_ARTIFACT=gch-v45-writer:dc5994b
+    EXPECTED_PACKAGE_SHA=a0787127fe434317d19b770620a74325c249a3768a6c9b0c2440bfd58271c1d4
+    EXPECTED_IMAGES_SHA=61f20094b7637f0312b07ec2afc484f64d7680a66da6f232ad15bdf1ceadf4f3
+    EXPECTED_OVERLAY_SHA=d8349d83770ee0558d3ca9db9267240b48ca0470da83a1486082bddee738eec9
+    OPERATOR=${SUDO_USER:-slave}
+    export PATH=/var/packages/ContainerManager/target/usr/bin:/usr/syno/bin:/usr/bin:/bin
+fi
 
-TARGET=/volume1/docker/garmin-coaching-hub
 STACK=$TARGET/stack
 COMPOSE=$STACK/compose.yaml
 BACKUPS=$TARGET/backups
 LOCK=$TARGET/job.lock
 BLOCKED=$TARGET/blocked
-DOCKER=/var/packages/ContainerManager/target/usr/bin/docker
 PACKAGE_NAME=v45-data-consolidation-payload.tar
-WEB_ARTIFACT=gch-v45-web:dc5994b
-WRITER_ARTIFACT=gch-v45-writer:dc5994b
-EXPECTED_PACKAGE_SHA=370b625af19e1288c5193e5ad68eebc85d57774de83d0f5c7c9d6afc4c187089
-EXPECTED_IMAGES_SHA=61f20094b7637f0312b07ec2afc484f64d7680a66da6f232ad15bdf1ceadf4f3
-EXPECTED_OVERLAY_SHA=d8349d83770ee0558d3ca9db9267240b48ca0470da83a1486082bddee738eec9
 MIN_AVAILABLE_KIB=307200
 STOP_AVAILABLE_KIB=153600
-OPERATOR=${SUDO_USER:-slave}
 STAGE_NAME=initialization
 CHANGED=0
 PROMOTED=0
@@ -38,7 +70,7 @@ RECOVERY_DIR=''
 ORIGIN_ROLLBACK=''
 ORIGIN_REPORT=''
 RECOVERY_ACTION=''
-EXPECTED_BASE_WEB_IMAGE=garmin-v45-web:nas
+EXPECTED_BASE_WEB_IMAGE=${GCH_SIM_BASE_WEB_IMAGE:-garmin-v45-web:nas}
 OVERLAY=$STACK/compose.v45-writer-ca.yaml
 CANDIDATE_OVERLAY=''
 OVERLAY_EXISTED=0
@@ -46,11 +78,11 @@ OVERLAY_SAVED=0
 OVERLAY_INSTALLED=0
 CA_VOLUME_CREATED=0
 
-OPHOME=$(awk -F: -v u="$OPERATOR" '$1==u {print $6}' /etc/passwd)
+if [ "$SIMULATION" != 1 ]; then OPHOME=$(awk -F: -v u="$OPERATOR" '$1==u {print $6}' /etc/passwd); fi
 [ "$(id -u)" -eq 0 ] || { echo 'blocked=requires_sudo'; exit 2; }
 [ -n "$OPHOME" ] && [ -d "$OPHOME/.gch-v43-deploy" ] || { echo 'blocked=operator_staging_missing'; exit 2; }
 PREVIOUS_STAGE=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b
-STAGE=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b-20261212-tls-verify-full
+if [ "$SIMULATION" != 1 ]; then STAGE=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b-20261212-final; fi
 [ -d "$STAGE" ] || { echo 'blocked=release_package_staging_missing'; exit 2; }
 PACKAGE=$STAGE/$PACKAGE_NAME
 [ "${1:-}" = apply ] || { echo 'blocked=explicit_apply_argument_required'; exit 2; }
@@ -71,11 +103,11 @@ chmod 0600 "$REPORT"
 chown "$OPERATOR:$(id -gn "$OPERATOR")" "$REPORT"
 
 compose() {
-    "$DOCKER" compose --project-name garmin-v43 --project-directory "$STACK" --file "$COMPOSE" "$@"
+    "$DOCKER" compose --project-name "$PROJECT" --project-directory "$STACK" --file "$COMPOSE" "$@"
 }
 
 compose_candidate() {
-    "$DOCKER" compose --project-name garmin-v43 --project-directory "$STACK" --file "$COMPOSE" --file "$CANDIDATE_OVERLAY" "$@"
+    "$DOCKER" compose --project-name "$PROJECT" --project-directory "$STACK" --file "$COMPOSE" --file "$CANDIDATE_OVERLAY" "$@"
 }
 
 external_health_snapshot() {
@@ -101,7 +133,7 @@ run_writer_guarded() {
         sample_kib=$(awk '$1=="MemAvailable:" {print $2}' /proc/meminfo)
         printf '%s|%s\n' "$(date -u +%FT%TZ)" "$sample_kib" >>"$writer_resource_samples"
         if [ "$sample_kib" -lt "$STOP_AVAILABLE_KIB" ]; then
-            writer_container=$("$DOCKER" ps -q --filter label=com.docker.compose.project=garmin-v43 --filter label=com.docker.compose.service=writer 2>/dev/null | sed -n '1p')
+            writer_container=$("$DOCKER" ps -q --filter label=com.docker.compose.project="$PROJECT" --filter label=com.docker.compose.service=writer 2>/dev/null | sed -n '1p')
             if [ -n "$writer_container" ]; then
                 emit 'resource_guard=mem_available_below_150MiB; stopping_only_temporary_writer_container'
                 "$DOCKER" stop --time 10 "$writer_container" >/dev/null 2>&1 || true
@@ -138,26 +170,26 @@ restore_files() {
 }
 
 rollback_images() {
-    rc=0
+    rollback_rc=0
     if [ "$WEB_TAGGED" -eq 1 ]; then
-        "$DOCKER" tag "$OLD_WEB_ID" "$WEB_IMAGE" || rc=1
+        "$DOCKER" tag "$OLD_WEB_ID" "$WEB_IMAGE" || rollback_rc=1
     fi
     if [ "$WRITER_TAGGED" -eq 1 ]; then
-        if [ "$OLD_WRITER_PRESENT" -eq 1 ]; then "$DOCKER" tag "$OLD_WRITER_ID" "$WRITER_IMAGE" || rc=1
-        elif "$DOCKER" image inspect "$WRITER_IMAGE" >/dev/null 2>&1; then "$DOCKER" image rm "$WRITER_IMAGE" >/dev/null 2>&1 || rc=1
+        if [ "$OLD_WRITER_PRESENT" -eq 1 ]; then "$DOCKER" tag "$OLD_WRITER_ID" "$WRITER_IMAGE" || rollback_rc=1
+        elif "$DOCKER" image inspect "$WRITER_IMAGE" >/dev/null 2>&1; then "$DOCKER" image rm "$WRITER_IMAGE" >/dev/null 2>&1 || rollback_rc=1
         fi
     fi
-    restore_files || rc=1
+    restore_files || rollback_rc=1
     if [ "$PROMOTED" -eq 1 ]; then
-        compose up -d --no-deps --no-build web >/dev/null 2>&1 || rc=1
+        compose up -d --no-deps --no-build web >/dev/null 2>&1 || rollback_rc=1
         web_id=$(compose ps -q web 2>/dev/null | sed -n '1p')
-        [ -n "$web_id" ] || rc=1
+        [ -n "$web_id" ] || rollback_rc=1
         if [ -n "$web_id" ]; then
             state=$("$DOCKER" inspect --format '{{.State.Running}} {{.State.OOMKilled}}' "$web_id" 2>/dev/null || true)
-            [ "$state" = 'true false' ] || rc=1
+            [ "$state" = 'true false' ] || rollback_rc=1
         fi
     fi
-    return "$rc"
+    return "$rollback_rc"
 }
 
 state_value() {
@@ -282,7 +314,7 @@ baseline_kind() {
 
 recover_existing_marker() {
     [ "$BLOCKED_EXISTED" -eq 1 ] || return 0
-    active_writer=$($DOCKER ps -q --filter label=com.docker.compose.project=garmin-v43 --filter label=com.docker.compose.service=writer 2>/dev/null | sed -n '1p')
+    active_writer=$($DOCKER ps -q --filter label=com.docker.compose.project="$PROJECT" --filter label=com.docker.compose.service=writer 2>/dev/null | sed -n '1p')
     ACTIVE_JOB=no
     [ -z "$active_writer" ] || ACTIVE_JOB=yes
     [ -d /proc ] || fail 'process_table_unavailable_during_marker_recovery'
@@ -453,9 +485,9 @@ prepare_public_ca_volume() {
     if "$DOCKER" volume inspect "$WRITER_CA_VOLUME" >/dev/null 2>&1; then
         volume_project=$("$DOCKER" volume inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$WRITER_CA_VOLUME") || fail 'ca_volume_labels_unavailable'
         volume_key=$("$DOCKER" volume inspect --format '{{ index .Labels "com.docker.compose.volume" }}' "$WRITER_CA_VOLUME") || fail 'ca_volume_labels_unavailable'
-        [ "$volume_project" = garmin-v43 ] && [ "$volume_key" = db-ca ] || fail 'ca_volume_identity_conflict'
+        [ "$volume_project" = "$PROJECT" ] && [ "$volume_key" = db-ca ] || fail 'ca_volume_identity_conflict'
     else
-        "$DOCKER" volume create --label com.docker.compose.project=garmin-v43 \
+        "$DOCKER" volume create --label "com.docker.compose.project=$PROJECT" \
             --label com.docker.compose.volume=db-ca "$WRITER_CA_VOLUME" >"$TMP/ca-volume-create.out" 2>"$TMP/ca-volume-create.err" ||
             fail 'ca_volume_create_failed'
         CA_VOLUME_CREATED=1
@@ -478,10 +510,15 @@ prepare_public_ca_volume() {
             'for f in /etc/gch-ca/*; do [ -e "$f" ] || continue; printf "%s\n" "${f##*/}"; done' \
             >"$TMP/ca-volume-entries.txt" 2>"$TMP/ca-volume-read.err" || fail 'ca_volume_read_failed'
         [ ! -s "$TMP/ca-volume-entries.txt" ] || fail 'ca_volume_has_unexpected_contents'
-        "$DOCKER" run --rm --network none --read-only --user 0:0 -v "$WRITER_CA_VOLUME:/etc/gch-ca:rw" \
-            -v "$TMP/server.crt:/tmp/server.crt:ro" --entrypoint /bin/sh "$DB_RUNTIME_IMAGE" -c \
-            'set -eu; test -s /tmp/server.crt; test -z "$(find /etc/gch-ca -mindepth 1 -maxdepth 1 -print -quit)"; install -m 0444 /tmp/server.crt /etc/gch-ca/server.crt' \
-            >"$TMP/ca-volume-populate.out" 2>"$TMP/ca-volume-populate.err" || fail 'ca_volume_population_failed'
+        if cat "$TMP/server.crt" | "$DOCKER" run --rm --network none --read-only --user 0:0 -i \
+            -v "$WRITER_CA_VOLUME:/etc/gch-ca:rw" --entrypoint /bin/sh "$DB_RUNTIME_IMAGE" -c \
+            'set -eu; test -z "$(find /etc/gch-ca -mindepth 1 -maxdepth 1 -print -quit)"; cat > /etc/gch-ca/server.crt; test -s /etc/gch-ca/server.crt; chmod 0444 /etc/gch-ca/server.crt' \
+            >"$TMP/ca-volume-populate.out" 2>"$TMP/ca-volume-populate.err"; then :
+        else
+            CA_POPULATE_RC=$?
+            emit "ca_volume_population=failed exit=$CA_POPULATE_RC"
+            fail 'ca_volume_population_failed'
+        fi
     fi
     VOLUME_CA_SHA=$("$DOCKER" run --rm --network none --read-only -v "$WRITER_CA_VOLUME:/etc/gch-ca:ro" \
         --entrypoint /bin/sh "$DB_RUNTIME_IMAGE" -c \
@@ -539,7 +576,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-emit "start project=garmin-v43 scope=frontend_writer_only real_garmin_sync=one"
+emit "start project=$PROJECT scope=frontend_writer_only real_garmin_sync=$([ "$SIMULATION" = 1 ] && echo no || echo one)"
 [ -e "$LOCK" ] || fail 'shared_job_lock_missing'
 command -v flock >/dev/null 2>&1 || fail 'shared_job_lock_tool_missing'
 exec 9>>"$LOCK"
@@ -689,7 +726,7 @@ available=$(awk '$1=="MemAvailable:" {print $2}' /proc/meminfo)
 [ "$available" -ge "$MIN_AVAILABLE_KIB" ] || fail 'memory_available_below_300MiB'
 oom_before=$(awk '$1=="oom_kill" {print $2}' /proc/vmstat 2>/dev/null || echo 0)
 swap_before=$(awk '$1=="SwapFree:" {print $2}' /proc/meminfo 2>/dev/null || echo 0)
-CRON=/etc/cron.d/garmin-coaching-hub
+if [ "$SIMULATION" != 1 ]; then CRON=/etc/cron.d/garmin-coaching-hub; fi
 [ -r "$CRON" ] || fail 'cron_definition_unavailable'
 CRON_SHA=$(sha256sum "$CRON" | awk '{print $1}')
 grep -Eq '^[[:space:]]*30[[:space:]]+2[[:space:]].*nas-jobs\.sh.*sync' "$CRON" || fail 'writer_schedule_0230_not_found'
@@ -771,7 +808,7 @@ emit "backup=verified name=$(basename "$BACKUP") bytes=$(wc -c <"$BACKUP/databas
 prepare_public_ca_volume
 
 inventory() {
-    "$DOCKER" exec "$DB_ID" psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -At <<'SQL'
+    "$DOCKER" exec -i "$DB_ID" psql -X -q -U postgres -d postgres -v ON_ERROR_STOP=1 -At <<'SQL'
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SELECT (SELECT count(*) FROM coaching.garmin_activities)||'|'||
        (SELECT count(DISTINCT activity_id) FROM coaching.garmin_activities)||'|'||
@@ -833,7 +870,7 @@ done
 if [ "$OLD_WRITER_PRESENT" -eq 1 ]; then "$DOCKER" tag "$OLD_WRITER_ID" "gch-v45-rollback-writer:$STAMP"; fi
 {
     printf 'created_utc=%s\n' "$STAMP"
-    printf 'project=garmin-v43\nweb_service_image=%s\nweb_previous_image_id=%s\nweb_rollback_tag=gch-v45-rollback-web:%s\n' "$WEB_IMAGE" "$OLD_WEB_ID" "$STAMP"
+    printf 'project=%s\nweb_service_image=%s\nweb_previous_image_id=%s\nweb_rollback_tag=gch-v45-rollback-web:%s\n' "$PROJECT" "$WEB_IMAGE" "$OLD_WEB_ID" "$STAMP"
     printf 'writer_service_image=%s\nwriter_previous_image_id=%s\nwriter_previous_tag_present=%s\nwriter_rollback_tag=gch-v45-rollback-writer:%s\n' "$WRITER_IMAGE" "${OLD_WRITER_ID:-none}" "$OLD_WRITER_PRESENT" "$STAMP"
     printf 'backup=%s\ncron_sha256=%s\n' "$(basename "$BACKUP")" "$CRON_SHA"
     printf 'run_writer_previous_sha256=%s\n' "$(sha256sum "$ROLLBACK/run-writer.sh" | awk '{print $1}')"
@@ -932,6 +969,9 @@ swap_growth_writer=$((swap_before - swap_after_writer))
 emit "writer_resource_check=passed mem_available_kib=$available swap_growth_kib=$swap_growth_writer oom_delta=0"
 
 STAGE_NAME=frontend_promotion
+if [ "$SIMULATION" = 1 ] && [ "$FAIL_POINT" = before_promotion ]; then
+    fail 'simulation_injected_before_frontend_promotion'
+fi
 PROMOTED=1
 if compose up -d --no-deps --no-build web >"$TMP/web-up.out" 2>"$TMP/web-up.err"; then :
 else
@@ -939,6 +979,9 @@ else
     WEB_UP_CATEGORY=$(python3 "$TMP/payload/compose-job.py" classify - <"$TMP/web-up.err")
     emit "frontend_compose_up=failed exit=$WEB_UP_RC category=$WEB_UP_CATEGORY"
     fail 'frontend_compose_up_failed'
+fi
+if [ "$SIMULATION" = 1 ] && [ "$FAIL_POINT" = after_promotion ]; then
+    fail 'simulation_injected_after_frontend_promotion'
 fi
 WEB_ID=$(compose ps -q web | sed -n '1p')
 [ -n "$WEB_ID" ] || fail 'frontend_container_missing_after_promotion'

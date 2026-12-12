@@ -3,12 +3,20 @@ set -eu
 umask 077
 stack=${1:?Compose project directory required}
 mode=${2:-sync}
+project=garmin-v43
+if [ "${GCH_RELEASE_SIMULATION:-0}" = 1 ]; then
+    project=${GCH_SIMULATION_PROJECT:-}
+    printf '%s\n' "$project" | grep -Eq '^gch-v45-[a-z0-9][a-z0-9-]{0,39}$' || {
+        echo 'writer_start=simulation_project_invalid'
+        exit 2
+    }
+fi
 compose() {
     if [ -s "$stack/compose.v45-writer-ca.yaml" ]; then
-        docker compose --project-name garmin-v43 --project-directory "$stack" --file "$stack/compose.yaml" \
+        docker compose --project-name "$project" --project-directory "$stack" --file "$stack/compose.yaml" \
             --file "$stack/compose.v45-writer-ca.yaml" "$@"
     else
-        docker compose --project-name garmin-v43 --project-directory "$stack" "$@"
+        docker compose --project-name "$project" --project-directory "$stack" --file "$stack/compose.yaml" "$@"
     fi
 }
 

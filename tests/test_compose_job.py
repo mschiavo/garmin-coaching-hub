@@ -233,7 +233,12 @@ class NasReleaseScriptSafety(unittest.TestCase):
         self.assertIn('"${1:-}" = apply', source)
         self.assertNotIn("REPLACE_", source)
         for key in ("EXPECTED_PACKAGE_SHA", "EXPECTED_IMAGES_SHA"):
-            digest = next(line.split("=", 1)[1] for line in source.splitlines() if line.startswith(key + "="))
+            digest = next(
+                value for line in source.splitlines()
+                if line.strip().startswith(key + "=")
+                for value in (line.split("=", 1)[1],)
+                if len(value) == 64
+            )
             self.assertEqual(len(digest), 64)
             self.assertEqual(digest, digest.lower())
         self.assertIn("shared_job_lock_busy", source)
@@ -285,7 +290,7 @@ class NasReleaseScriptSafety(unittest.TestCase):
         self.assertLess(source.index("flock -n 9"), source.index("\nrecover_existing_marker\n"))
         recovery_replace = source.index('replace_recovered_marker\nif [ "$SKIP_RELEASE"')
         self.assertLess(source.index("backup=verified"), recovery_replace)
-        self.assertIn("EXPECTED_BASE_WEB_IMAGE=garmin-v45-web:nas", source)
+        self.assertIn("EXPECTED_BASE_WEB_IMAGE=${GCH_SIM_BASE_WEB_IMAGE:-garmin-v45-web:nas}", source)
         self.assertIn("--active-job \"$ACTIVE_JOB\"", source)
         self.assertIn("writer_block_marker=removed_after_verified_completion", source)
 
