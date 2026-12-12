@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import argparse
+import hashlib
 from pathlib import Path
 import secrets
 import shutil
@@ -73,8 +75,20 @@ def env_file(path: Path) -> dict[str, str]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release-candidate-images", action="store_true",
+                        help="use the pinned V4.5 release frontend and writer images")
+    args = parser.parse_args()
+    use_release_images = args.release_candidate_images
+    candidate_web_image = "gch-v45-web:dc5994b"
+    candidate_writer_image = "gch-v45-writer:dc5994b"
+    expected_image_ids = {
+        candidate_web_image: "sha256:2ce1cf56e191aee1ff1945bc7b6092c37253276c54d7c5465a7b7fc63c686769",
+        candidate_writer_image: "sha256:cb117230ec9e1e90bd0d5deb88428795a174394a96ae6640f1355442ef55a208",
+    }
     temp = Path(tempfile.gettempdir()) / ("gch-data-chain-" + secrets.token_hex(8))
     project = "gch-data-chain-" + secrets.token_hex(6)
+    candidate_web_container = project + "-candidate-web-smoke"
     compose = temp / "compose.yaml"
     envpath = temp / ".env"
     ports = (54321, 54323)
@@ -94,6 +108,24 @@ def main() -> None:
         writer_env.write_text(writer_settings.replace(ca_option, ""), encoding="utf-8")
         os.environ["COMPOSE_PROJECT_NAME"] = project
         parsed = yaml.safe_load(compose.read_text(encoding="utf-8"))
+        if use_release_images:
+            for image, expected_id in expected_image_ids.items():
+                observed = run(["docker", "--context", "desktop-linux", "image", "inspect",
+                                "--format", "{{.Id}}", image], capture=True).strip()
+                if observed != expected_id:
+                    raise RuntimeError("release image missing or digest mismatch")
+            image_hash = run(["docker", "--context", "desktop-linux", "run", "--rm", "--entrypoint", "sha256sum",
+                              candidate_writer_image, "/app/sync_garmin.py", "/app/garmin_coverage.py"], capture=True)
+            source_hashes = {line.split()[-1]: line.split()[0].lower() for line in image_hash.splitlines()}
+            expected_source_hashes = {
+                "/app/sync_garmin.py": hashlib.sha256((ROOT / "sync_garmin.py").read_bytes()).hexdigest(),
+                "/app/garmin_coverage.py": hashlib.sha256((ROOT / "garmin_coverage.py").read_bytes()).hexdigest(),
+            }
+            if source_hashes != expected_source_hashes:
+                raise RuntimeError("release writer image source differs from tested worktree")
+            writer_service = parsed["services"]["writer"]
+            writer_service["image"] = candidate_writer_image
+            writer_service.pop("build", None)
         parsed["services"]["api-gw"]["ports"] = ["127.0.0.1:54321:8000"]
         cert_dir = temp / "certs"
         cert_dir.mkdir()
@@ -109,13 +141,52 @@ def main() -> None:
              "printf 'subjectAltName=DNS:localhost\\nbasicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature,keyEncipherment\\nextendedKeyUsage=serverAuth\\n' > san; "
              "openssl x509 -req -in garmin.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile san -out garmin.crt 2>/dev/null; rm ca.key garmin.csr san ca.srl"])
         cli = ["docker", "--context", "desktop-linux", "compose", "-p", project, "-f", str(compose), "--env-file", str(envpath)]
-        run(cli + ["build", "db", "auth", "rest", "api-gw", "web", "writer"], timeout=1200)
+        build_services = ["db", "auth", "rest", "api-gw", "web"]
+        if not use_release_images:
+            build_services.append("writer")
+        run(cli + ["build", *build_services], timeout=1200)
         run(cli + ["up", "-d", "db", "auth", "rest", "api-gw", "web"], timeout=300)
         time.sleep(8)
         run(cli + ["--profile", "setup", "run", "--rm", "bootstrap"], timeout=180)
         (temp / "garmin.env").write_text("GARMIN_PERSONAL_API_KEY=synthetic-key\n", encoding="utf-8")
         run(cli + ["run", "--rm", "--no-deps", "-e", "PYTHONPATH=/app",
                    "writer", "python", "/tmp/writer-e2e.py"], timeout=180)
+        if use_release_images:
+            run(["docker", "--context", "desktop-linux", "run", "-d", "--rm", "--name",
+                 candidate_web_container, "--network", project + "_default", candidate_web_image], timeout=60)
+            html = ""
+            auth_health = False
+            probe_env = env_file(envpath)
+            for _ in range(30):
+                probe = subprocess.run(["docker", "--context", "desktop-linux", "exec", candidate_web_container,
+                                        "wget", "-qO-", "http://127.0.0.1:8080/"], check=False,
+                                       text=True, capture_output=True, timeout=10)
+                if probe.returncode == 0:
+                    html = probe.stdout
+                    auth_probe = subprocess.run(["docker", "--context", "desktop-linux", "exec", "-e",
+                                                 "GCH_TEST_ANON_KEY=" + probe_env["ANON_KEY"], candidate_web_container,
+                                                 "sh", "-c", 'wget -qO- --header="apikey: $GCH_TEST_ANON_KEY" '
+                                                 'http://127.0.0.1:8080/auth/v1/health'], check=False,
+                                                text=True, capture_output=True, timeout=10)
+                    auth_health = auth_probe.returncode == 0
+                    if auth_health:
+                        break
+                time.sleep(1)
+            if not html or ("<html" not in html.lower() and "<!doctype html" not in html.lower()):
+                state = subprocess.run(["docker", "--context", "desktop-linux", "inspect", "--format", "{{.State.Status}}",
+                                        candidate_web_container], check=False, text=True, capture_output=True)
+                logs = subprocess.run(["docker", "--context", "desktop-linux", "logs", "--tail", "20",
+                                       candidate_web_container], check=False, text=True, capture_output=True)
+                print("candidate_web_state=" + (state.stdout.strip() or "unavailable"))
+                print("candidate_web_log=" + (logs.stderr + logs.stdout).strip().replace("\n", " | ")[:1000])
+                raise RuntimeError("release frontend application document probe failed")
+            if not auth_health:
+                logs = subprocess.run(["docker", "--context", "desktop-linux", "logs", "--tail", "20",
+                                       candidate_web_container], check=False, text=True, capture_output=True)
+                print("candidate_web_log=" + (logs.stderr + logs.stdout).strip().replace("\n", " | ")[:1000])
+                raise RuntimeError("release frontend Auth gateway probe failed")
+            print("release_candidate_frontend_image=started http=200 auth_gateway=200; browser_not_pointed_at_production=yes")
+            print("release_candidate_writer_image=exact_id source_hashes_match; sync_garmin_real_code=passed")
         env = env_file(envpath)
         owner = env_file(temp / "owner-login.env")
         base = "http://127.0.0.1:54321"
@@ -157,6 +228,8 @@ def main() -> None:
         print("playwright_auth_postgrest_desktop_integration=passed")
         print("ephemeral_chain=writer_https_stub_to_postgres_to_auth_postgrest_to_dashboard_data")
     finally:
+        subprocess.run(["docker", "--context", "desktop-linux", "rm", "-f", candidate_web_container],
+                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             run(["docker", "--context", "desktop-linux", "compose", "-p", project, "-f", str(compose), "--env-file", str(envpath),
                  "down", "--volumes", "--remove-orphans"], timeout=180)

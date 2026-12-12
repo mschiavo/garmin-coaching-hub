@@ -98,6 +98,28 @@ def validate_release_baseline(config):
     return 0, "production_baseline_identity_valid"
 
 
+def _service_environment_value(service, name, compose_dir):
+    environment = service.get("environment") or {}
+    value = environment.get(name) if isinstance(environment, dict) else None
+    if value is not None:
+        return str(value)
+    for env_file in service.get("env_file", []) or []:
+        env_path = env_file.get("path") if isinstance(env_file, dict) else env_file
+        if not env_path:
+            continue
+        path = Path(env_path)
+        if not path.is_absolute():
+            path = compose_dir / path
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip().strip("\"'")
+    return None
+
+
 def validate_release_compose(config, compose_dir):
     """Validate the CA-enabled candidate and return only non-secret metadata."""
     code, value = _validate_baseline_identity(config)
@@ -139,25 +161,9 @@ def validate_release_compose(config, compose_dir):
     if not expected_ca_volume or not ca_volume_spec.get("external") or ca_volume_spec.get("name") != expected_ca_volume:
         return _failure(10, "candidate_ca_volume_identity_mismatch")
 
-    env = writer.get("environment") or {}
-    dsn = env.get("SUPABASE_DATABASE_URL", "")
+    dsn = _service_environment_value(writer, "SUPABASE_DATABASE_URL", compose_dir) or ""
     if not dsn:
-        for env_file in writer.get("env_file", []) or []:
-            env_path = env_file.get("path") if isinstance(env_file, dict) else env_file
-            if not env_path:
-                continue
-            path = Path(env_path)
-            if not path.is_absolute():
-                path = compose_dir / path
-            try:
-                for line in path.read_text(encoding="utf-8").splitlines():
-                    if line.startswith("SUPABASE_DATABASE_URL="):
-                        dsn = line.split("=", 1)[1].strip().strip("\"'")
-                        break
-            except OSError:
-                continue
-            if dsn:
-                break
+        return _failure(8, "writer_database_dsn_unavailable")
     try:
         parsed = urlsplit(dsn)
         host = parsed.hostname or ""
@@ -186,6 +192,14 @@ def validate_release_compose(config, compose_dir):
         return _failure(12, "writer_ca_path_mismatch")
     ca_path = dsn_ca_path or "/etc/gch-ca/server.crt"
 
+    # Cron follows DSM's system clock, while civil Garmin dates follow the
+    # writer's application timezone. The app defaults to Europe/Rome; reject
+    # an explicit conflicting value and verify the IANA rules in its image.
+    writer_timezone = _service_environment_value(writer, "GARMIN_TIMEZONE", compose_dir)
+    writer_timezone = "Europe/Rome" if writer_timezone is None else writer_timezone
+    if writer_timezone != "Europe/Rome":
+        return _failure(13, "writer_application_timezone_mismatch")
+
     def image(name):
         return services[name].get("image") or f"{project}-{name}"
 
@@ -202,6 +216,7 @@ def validate_release_compose(config, compose_dir):
         "WRITER_CA_VOLUME": ca_volume_spec["name"],
         "WRITER_CA_MOUNT": "readonly",
         "WRITER_PRIVATE_KEY_MOUNT": "no",
+        "WRITER_TIMEZONE": writer_timezone,
     }
 
 

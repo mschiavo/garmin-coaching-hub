@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -55,6 +56,31 @@ class ComposeJobTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(result["WRITER_CA_VOLUME"], "garmin-v43_db-ca-v45-consolidation")
         self.assertEqual(result["WRITER_CA_PATH"], "/etc/gch-ca/server.crt")
+        self.assertEqual(result["WRITER_TIMEZONE"], "Europe/Rome")
+
+    def test_writer_civil_timezone_defaults_or_comes_from_private_env_file(self):
+        config = self.release_compose()
+        code, result = compose_job.validate_release_compose(config, ROOT)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["WRITER_TIMEZONE"], "Europe/Rome")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "garmin.env"
+            path.write_text(
+                "GARMIN_TIMEZONE=Europe/Rome\n"
+                "SUPABASE_DATABASE_URL=postgresql://writer:synthetic@db:5432/postgres?sslmode=verify-full\n"
+            )
+            service = config["services"]["writer"]
+            service.pop("environment")
+            service["env_file"] = [str(path)]
+            code, result = compose_job.validate_release_compose(config, Path(temporary))
+            self.assertEqual(code, 0)
+            self.assertEqual(result["WRITER_TIMEZONE"], "Europe/Rome")
+
+    def test_writer_civil_timezone_rejects_explicit_mismatch(self):
+        config = self.release_compose()
+        config["services"]["writer"]["environment"]["GARMIN_TIMEZONE"] = "UTC"
+        code, reason = compose_job.validate_release_compose(config, ROOT)
+        self.assertEqual((code, reason), (13, "writer_application_timezone_mismatch"))
 
     def test_ca_contract_rejects_missing_duplicate_writable_and_wrong_target_mounts(self):
         cases = {
@@ -273,7 +299,12 @@ class NasReleaseScriptSafety(unittest.TestCase):
             "mark promotion attempted before Compose so a partial failed `up` is rolled back",
         )
         self.assertIn("cron_definition_changed", source)
-        self.assertIn("nas_timezone_not_europe_rome", source)
+        self.assertNotIn("nas_timezone_not_europe_rome", source)
+        self.assertNotIn("ZoneInfo.from_file", source)
+        self.assertIn("host_python3_8_or_newer_required_for_release_helpers", source)
+        self.assertIn("writer_application_timezone_contract_mismatch", source)
+        self.assertIn("verify_writer_timezone", source)
+        self.assertIn("cron_schedule=DSM_local_time writer_civil_timezone=$WRITER_TIMEZONE", source)
         self.assertNotIn("supabase/migrations", source)
         self.assertNotIn("compose down", source)
         self.assertEqual(source.count('run-writer.sh" "$STACK" sync'), 1)

@@ -37,7 +37,7 @@ else
     PROJECT=garmin-v43
     WEB_ARTIFACT=gch-v45-web:dc5994b
     WRITER_ARTIFACT=gch-v45-writer:dc5994b
-    EXPECTED_PACKAGE_SHA=a0787127fe434317d19b770620a74325c249a3768a6c9b0c2440bfd58271c1d4
+    EXPECTED_PACKAGE_SHA=3cbf83b1cddaca1f8c2d50674cb5397c3eb2a957e334c33b66672981a0058601
     EXPECTED_IMAGES_SHA=61f20094b7637f0312b07ec2afc484f64d7680a66da6f232ad15bdf1ceadf4f3
     EXPECTED_OVERLAY_SHA=d8349d83770ee0558d3ca9db9267240b48ca0470da83a1486082bddee738eec9
     OPERATOR=${SUDO_USER:-slave}
@@ -463,6 +463,17 @@ PY
     [ "$TLS_RC" -eq 0 ] && [ "$TLS_LINE" = 'tls_probe=passed verify_full=connect_verified host=db pg_stat_ssl=true public_ca_only=yes' ] || fail 'writer_tls_probe_failed'
 }
 
+verify_writer_timezone() {
+    STAGE_NAME=writer_timezone_rules
+    if compose_candidate --profile jobs run --rm --no-deps -T --entrypoint python writer -c \
+        'from datetime import datetime, timezone; from zoneinfo import ZoneInfo; z=ZoneInfo("Europe/Rome"); jan=datetime(2027,1,15,12,tzinfo=z).utcoffset().total_seconds(); jul=datetime(2027,7,15,12,tzinfo=z).utcoffset().total_seconds(); before=datetime(2027,3,28,0,59,tzinfo=timezone.utc).astimezone(z); after=datetime(2027,3,28,1,0,tzinfo=timezone.utc).astimezone(z); autumn_before=datetime(2027,10,31,0,59,tzinfo=timezone.utc).astimezone(z); autumn_after=datetime(2027,10,31,1,0,tzinfo=timezone.utc).astimezone(z); assert (jan,jul)==(3600,7200) and (before.hour,before.minute,before.utcoffset().total_seconds())==(1,59,3600) and (after.hour,after.minute,after.utcoffset().total_seconds())==(3,0,7200) and (autumn_before.hour,autumn_before.minute,autumn_before.utcoffset().total_seconds())==(2,59,7200) and (autumn_after.hour,autumn_after.minute,autumn_after.utcoffset().total_seconds())==(2,0,3600); print("writer_timezone=Europe/Rome winter_summer_and_dst_rules=verified")' \
+        >"$TMP/timezone.out" 2>"$TMP/timezone.err"; then TZ_RC=0; else TZ_RC=$?; fi
+    TZ_LINE=$(grep -m 1 '^writer_timezone=' "$TMP/timezone.out" 2>/dev/null || true)
+    [ "$TZ_RC" -eq 0 ] && [ "$TZ_LINE" = 'writer_timezone=Europe/Rome winter_summer_and_dst_rules=verified' ] ||
+        fail "writer_timezone_rules_unavailable_in_candidate_image_exit_$TZ_RC"
+    emit "$TZ_LINE"
+}
+
 prepare_public_ca_volume() {
     STAGE_NAME=populate_public_ca_volume
     DB_ID=$(compose ps -q db | sed -n '1p')
@@ -577,6 +588,13 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 emit "start project=$PROJECT scope=frontend_writer_only real_garmin_sync=$([ "$SIMULATION" = 1 ] && echo no || echo one)"
+PYTHON_VERSION=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) || fail 'host_python3_runtime_unavailable'
+PYTHON_MAJOR=$(printf '%s' "$PYTHON_VERSION" | cut -d. -f1)
+PYTHON_MINOR=$(printf '%s' "$PYTHON_VERSION" | cut -d. -f2)
+case "$PYTHON_MAJOR:$PYTHON_MINOR" in *[!0-9:]*) fail 'host_python3_version_unparseable' ;; esac
+[ "$PYTHON_MAJOR" -gt 3 ] || { [ "$PYTHON_MAJOR" -eq 3 ] && [ "$PYTHON_MINOR" -ge 8 ]; } ||
+    fail 'host_python3_8_or_newer_required_for_release_helpers'
+emit "host_python_runtime=compatible version=$PYTHON_VERSION helper_requirement=3.8_plus"
 [ -e "$LOCK" ] || fail 'shared_job_lock_missing'
 command -v flock >/dev/null 2>&1 || fail 'shared_job_lock_tool_missing'
 exec 9>>"$LOCK"
@@ -661,10 +679,12 @@ WRITER_CA_PATH=$(awk -F= '$1=="WRITER_CA_PATH" {print substr($0,index($0,"=")+1)
 WRITER_CA_VOLUME=$(awk -F= '$1=="WRITER_CA_VOLUME" {print substr($0,index($0,"=")+1)}' "$TMP/services.env")
 WRITER_CA_MOUNT=$(awk -F= '$1=="WRITER_CA_MOUNT" {print $2}' "$TMP/services.env")
 WRITER_PRIVATE_KEY_MOUNT=$(awk -F= '$1=="WRITER_PRIVATE_KEY_MOUNT" {print $2}' "$TMP/services.env")
+WRITER_TIMEZONE=$(awk -F= '$1=="WRITER_TIMEZONE" {print substr($0,index($0,"=")+1)}' "$TMP/services.env")
     case "$WEB_IMAGE$WRITER_IMAGE$REST_IMAGE" in *[!A-Za-z0-9._/:@-]*|'') fail 'compose_image_reference_invalid' ;; esac
 emit "compose_candidate=validated rest_image=$REST_IMAGE writer_service_profile=jobs writer_host=$WRITER_HOST writer_sslmode=$WRITER_SSLMODE tls_enforcement=$WRITER_TLS_ENFORCEMENT writer_ca_path=$WRITER_CA_PATH writer_ca_volume=$WRITER_CA_VOLUME writer_ca_mount=$WRITER_CA_MOUNT private_key_mount=$WRITER_PRIVATE_KEY_MOUNT dashboard_bind=$WEB_HOST:$WEB_PORT"
 [ "$WRITER_SSLMODE" = verify-full ] && [ "$WRITER_TLS_ENFORCEMENT" = connect_verified ] &&
     [ "$WRITER_CA_PATH" = /etc/gch-ca/server.crt ] || fail 'writer_candidate_tls_contract_mismatch'
+[ "$WRITER_TIMEZONE" = Europe/Rome ] || fail 'writer_application_timezone_contract_mismatch'
 if [ -e "$OVERLAY" ] || [ -L "$OVERLAY" ]; then
     [ -f "$OVERLAY" ] && [ ! -L "$OVERLAY" ] || fail 'installed_writer_overlay_not_regular_file'
     [ "$(sha256sum "$OVERLAY" | awk '{print $1}')" = "$EXPECTED_OVERLAY_SHA" ] || fail 'installed_writer_overlay_conflicts_with_release'
@@ -731,17 +751,9 @@ if [ "$SIMULATION" != 1 ]; then CRON=/etc/cron.d/garmin-coaching-hub; fi
 CRON_SHA=$(sha256sum "$CRON" | awk '{print $1}')
 grep -Eq '^[[:space:]]*30[[:space:]]+2[[:space:]].*nas-jobs\.sh.*sync' "$CRON" || fail 'writer_schedule_0230_not_found'
 grep -Eq '^[[:space:]]*30[[:space:]]+5[[:space:]].*nas-jobs\.sh.*backup' "$CRON" || fail 'backup_schedule_0530_not_found'
-python3 - <<'PY' || fail 'nas_timezone_not_europe_rome'
-from datetime import datetime
-from zoneinfo import ZoneInfo
-from pathlib import Path
-system = ZoneInfo.from_file(Path('/etc/localtime').open('rb'))
-rome = ZoneInfo('Europe/Rome')
-for sample in (datetime(2027, 1, 15, 12), datetime(2027, 7, 15, 12)):
-    if sample.replace(tzinfo=system).utcoffset() != sample.replace(tzinfo=rome).utcoffset():
-        raise SystemExit(1)
-PY
-emit 'nas_timezone=Europe/Rome_rules_verified_for_winter_and_summer'
+HOST_TZ=$(date +%Z 2>/dev/null || echo unknown)
+HOST_UTC_OFFSET=$(date +%z 2>/dev/null || echo unknown)
+emit "host_clock_timezone=$HOST_TZ host_utc_offset=$HOST_UTC_OFFSET cron_schedule=DSM_local_time writer_civil_timezone=$WRITER_TIMEZONE"
 if command -v pidof >/dev/null 2>&1; then
     pidof crond >/dev/null 2>&1 || pidof cron >/dev/null 2>&1 || fail 'cron_daemon_not_running'
 else
@@ -902,6 +914,7 @@ mv "$TMP/compose-overlay.new" "$OVERLAY"
 emit 'writer_ca_overlay=installed_for_persistent_scheduled_jobs'
 
 verify_writer_tls
+verify_writer_timezone
 
 STAGE_NAME=single_controlled_garmin_sync
 available=$(awk '$1=="MemAvailable:" {print $2}' /proc/meminfo)

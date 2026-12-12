@@ -3,10 +3,26 @@
 # this repository mounted. It executes the production apply script verbatim in
 # its guarded simulation mode; every Compose project and volume is unique.
 set -eu
-apk add --no-cache python3 curl openssl coreutils procps tzdata util-linux dcron >/dev/null
-ln -sf /usr/local/bin/docker /usr/bin/docker
-cp /usr/share/zoneinfo/Europe/Rome /etc/localtime
-crond
+if command -v apk >/dev/null 2>&1; then
+    apk add --no-cache curl openssl coreutils procps tzdata util-linux dcron >/dev/null
+    crond
+elif command -v apt-get >/dev/null 2>&1; then
+    if ! command -v curl >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1 ||
+       ! command -v flock >/dev/null 2>&1 || ! command -v crontab >/dev/null 2>&1; then
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl openssl coreutils procps tzdata util-linux cron >/dev/null
+    fi
+    service cron start 2>/dev/null || true
+else
+    echo 'rehearsal_runner_package_manager_unsupported' >&2
+    exit 2
+fi
+DOCKER_BIN=$(command -v docker)
+[ -n "$DOCKER_BIN" ] || { echo 'rehearsal_docker_cli_missing' >&2; exit 2; }
+ln -sf "$DOCKER_BIN" /usr/bin/docker
+python3 -c 'import sys; assert sys.version_info[:2] == (3, 8), sys.version'
+docker compose version | grep -q 'v2\.20\.1' || { echo 'rehearsal_compose_version_mismatch' >&2; exit 2; }
+echo "rehearsal_runtime=python_$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])') compose_$(docker compose version --short)"
 
 SIM_ROOT=/tmp/gch-v45-release-rehearsal
 RUN_TOKEN=${GCH_REHEARSAL_RUN_TOKEN:-$(date -u +%H%M%S)-$$}
@@ -57,54 +73,24 @@ cat >"$WEB_CONTEXT/candidate.html" <<'EOF'
 <!doctype html><title>V4.5 consolidated</title><h1>V4.5 consolidated</h1>
 EOF
 cat >"$GATEWAY_CONTEXT/Dockerfile" <<'EOF'
-FROM envoyproxy/envoy:v1.39.6
-COPY envoy.yaml /etc/envoy/envoy.yaml
-CMD ["-c", "/etc/envoy/envoy.yaml", "--log-level", "warning"]
+FROM nginx:1.28.0-alpine
+COPY gateway.conf /etc/nginx/conf.d/default.conf
 EOF
-cat >"$GATEWAY_CONTEXT/envoy.yaml" <<'EOF'
-static_resources:
-  listeners:
-  - name: ingress
-    address: {socket_address: {address: 0.0.0.0, port_value: 8000}}
-    filter_chains:
-    - filters:
-      - name: envoy.filters.network.http_connection_manager
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-          stat_prefix: ingress
-          route_config:
-            name: routes
-            virtual_hosts:
-            - name: app
-              domains: ["*"]
-              routes:
-              - match: {prefix: "/auth/v1/"}
-                route: {cluster: auth, prefix_rewrite: "/"}
-              - match: {prefix: "/rest/v1/"}
-                route: {cluster: rest, prefix_rewrite: "/"}
-              - match: {prefix: "/"}
-                direct_response: {status: 200}
-          http_filters:
-          - name: envoy.filters.http.router
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
-  clusters:
-  - name: auth
-    type: STRICT_DNS
-    connect_timeout: 2s
-    lb_policy: ROUND_ROBIN
-    load_assignment:
-      cluster_name: auth
-      endpoints: [{lb_endpoints: [{endpoint: {address: {socket_address: {address: auth, port_value: 9999}}}}]}]
-  - name: rest
-    type: STRICT_DNS
-    connect_timeout: 2s
-    lb_policy: ROUND_ROBIN
-    load_assignment:
-      cluster_name: rest
-      endpoints: [{lb_endpoints: [{endpoint: {address: {socket_address: {address: rest, port_value: 3000}}}}]}]
-admin:
-  address: {socket_address: {address: 127.0.0.1, port_value: 9901}}
+cat >"$GATEWAY_CONTEXT/gateway.conf" <<'EOF'
+server {
+ listen 8000;
+ location /auth/v1/ {
+  proxy_pass http://auth:9999/;
+  proxy_set_header apikey $http_apikey;
+  proxy_set_header Authorization $http_authorization;
+}
+ location /rest/v1/ {
+  proxy_pass http://rest:3000/;
+  proxy_set_header apikey $http_apikey;
+  proxy_set_header Authorization $http_authorization;
+ }
+ location / { return 404; }
+}
 EOF
 cat >"$WRITER_CONTEXT/Dockerfile" <<'EOF'
 FROM python:3.12.10-slim
@@ -443,8 +429,30 @@ run_scenario() {
     }
     # The base Compose is now live and the runner joins its isolated network.
     docker compose --project-name "$project" --project-directory "$base/stack" --file "$base/stack/compose.yaml" up -d >/dev/null
+    # Compose may replace api-gw after the first web start. Nginx resolves its
+    # static upstream at process startup, so recreate only the disposable web
+    # fixture after the gateway identity is stable (the production app image
+    # is independently smoke-tested on the same isolated network).
+    docker compose --project-name "$project" --project-directory "$base/stack" --file "$base/stack/compose.yaml" \
+        up -d --no-deps --force-recreate web >/dev/null
     curl -fsS --max-time 10 http://rest:3000/ >/dev/null || { echo 'postgrest_api_stub_unavailable'; return 1; }
-    curl -fsS --max-time 10 http://web:8080/auth/v1/health >/dev/null || { echo 'auth_gateway_stub_unavailable'; return 1; }
+    auth_ready=0
+    i=0
+    while [ "$i" -lt 30 ]; do
+        if curl -fsS --max-time 2 http://web:8080/auth/v1/health >/dev/null 2>&1; then auth_ready=1; break; fi
+        i=$((i + 1)); sleep 1
+    done
+    if [ "$auth_ready" -ne 1 ]; then
+        echo 'auth_gateway_stub_unavailable; sanitized disposable service logs follow'
+        docker inspect --format '{{.State.Status}}|{{.State.ExitCode}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${project}-auth-1" 2>&1 || :
+        for endpoint in http://auth:9999/health http://api-gw:8000/auth/v1/health http://web:8080/auth/v1/health; do
+            code=$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' "$endpoint" 2>/dev/null) || code=000
+            echo "auth_probe_endpoint=${endpoint##*/} status=$code"
+        done
+        docker logs --tail 30 "${project}-auth-1" 2>&1 || :
+        docker logs --tail 30 "${project}-api-gw-1" 2>&1 || :
+        return 1
+    fi
     curl -fsS --max-time 10 http://web:8080/ >/dev/null || { echo 'baseline_dashboard_unavailable'; return 1; }
     assert_clean_external "$project"
     cp "$base/stack/nas-v45-data-consolidation-apply.sh" "$stage/apply.sh"
@@ -545,7 +553,20 @@ cleanup_rehearsal() {
 trap cleanup_rehearsal EXIT
 
 # Run each isolated project. No command in this test addresses NAS/cloud/Garmin.
-run_scenario success none 1
-run_scenario rollback-after-promotion after_promotion 0
-run_scenario pre-promotion-failure before_promotion 0
-echo 'release_manager_integration=passed success=1 post_promotion_rollback=1 pre_promotion_failure=1 retry=passed real_garmin=no production=no'
+if [ -n "${GCH_REHEARSAL_ONLY:-}" ]; then
+    case "$GCH_REHEARSAL_ONLY" in
+        success) run_scenario success none 1 ;;
+        rollback) run_scenario rollback-after-promotion after_promotion 0 ;;
+        prepromotion) run_scenario pre-promotion-failure before_promotion 0 ;;
+        *) echo 'rehearsal_scenario_invalid' >&2; exit 2 ;;
+    esac
+else
+    run_scenario success none 1
+    run_scenario rollback-after-promotion after_promotion 0
+    run_scenario pre-promotion-failure before_promotion 0
+fi
+if [ -n "${GCH_REHEARSAL_ONLY:-}" ]; then
+    echo "release_manager_integration_scenario=${GCH_REHEARSAL_ONLY} completed real_garmin=no production=no"
+else
+    echo 'release_manager_integration=passed success=1 post_promotion_rollback=1 pre_promotion_failure=1 retry=passed real_garmin=no production=no'
+fi
