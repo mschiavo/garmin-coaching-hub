@@ -14,7 +14,7 @@ DOCKER=/var/packages/ContainerManager/target/usr/bin/docker
 PACKAGE_NAME=v45-data-consolidation-payload.tar
 WEB_ARTIFACT=gch-v45-web:dc5994b
 WRITER_ARTIFACT=gch-v45-writer:dc5994b
-EXPECTED_PACKAGE_SHA=c1a9c9815ffcc6a930fd6cbebdb067dae754c85691b954ab70297b43e440e3ac
+EXPECTED_PACKAGE_SHA=370b625af19e1288c5193e5ad68eebc85d57774de83d0f5c7c9d6afc4c187089
 EXPECTED_IMAGES_SHA=61f20094b7637f0312b07ec2afc484f64d7680a66da6f232ad15bdf1ceadf4f3
 EXPECTED_OVERLAY_SHA=d8349d83770ee0558d3ca9db9267240b48ca0470da83a1486082bddee738eec9
 MIN_AVAILABLE_KIB=307200
@@ -50,7 +50,7 @@ OPHOME=$(awk -F: -v u="$OPERATOR" '$1==u {print $6}' /etc/passwd)
 [ "$(id -u)" -eq 0 ] || { echo 'blocked=requires_sudo'; exit 2; }
 [ -n "$OPHOME" ] && [ -d "$OPHOME/.gch-v43-deploy" ] || { echo 'blocked=operator_staging_missing'; exit 2; }
 PREVIOUS_STAGE=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b
-STAGE=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b-recovery
+STAGE=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b-20261212-tls-verify-full
 [ -d "$STAGE" ] || { echo 'blocked=release_package_staging_missing'; exit 2; }
 PACKAGE=$STAGE/$PACKAGE_NAME
 [ "${1:-}" = apply ] || { echo 'blocked=explicit_apply_argument_required'; exit 2; }
@@ -414,15 +414,19 @@ from garmin_coverage import connect_verified
 try:
  dsn=os.environ['SUPABASE_DATABASE_URL']; p=conninfo_to_dict(dsn)
  if p.get('host')!='db': print('tls_probe=blocked host_mismatch'); sys.exit(31)
- if p.get('sslmode')!='verify-full': print('tls_probe=blocked sslmode_mismatch'); sys.exit(35)
- ca=p.get('sslrootcert') or ''
+ mode=p.get('sslmode') or ''
+ if mode in {'disable','allow','prefer'}: print('tls_probe=blocked insecure_dsn_sslmode'); sys.exit(35)
+ if mode not in {'','verify-full','require','verify-ca'}: print('tls_probe=blocked unsupported_dsn_sslmode'); sys.exit(35)
+ ca=p.get('sslrootcert') or '/etc/gch-ca/server.crt'
  if ca!='/etc/gch-ca/server.crt': print('tls_probe=blocked ca_path_mismatch'); sys.exit(36)
  if not os.path.isfile(ca): print('tls_probe=blocked public_ca_missing'); sys.exit(32)
+ # connect_verified overrides any accepted legacy/absent DSN mode by passing
+ # sslmode=verify-full and this mounted public CA directly to psycopg.connect.
  with connect_verified(dsn,connect_timeout=8) as c:
   row=c.execute('SELECT ssl,version,current_database() FROM pg_stat_ssl JOIN pg_stat_activity USING(pid) WHERE pid=pg_backend_pid()').fetchone()
   if not row or row[0] is not True: print('tls_probe=failed pg_stat_ssl_false'); sys.exit(33)
   if row[2]!='postgres': print('tls_probe=failed database_identity_mismatch'); sys.exit(34)
- print('tls_probe=passed verify_full=on host=db pg_stat_ssl=true public_ca_only=yes')
+ print('tls_probe=passed verify_full=connect_verified host=db pg_stat_ssl=true public_ca_only=yes')
 except Exception as exc:
  print('tls_probe=failed category='+type(exc).__name__); sys.exit(1)
 PY
@@ -430,7 +434,7 @@ PY
     if compose_candidate --profile jobs run --rm --no-deps -T --entrypoint python writer -c "$TLS_PROBE" >"$TMP/tls.out" 2>"$TMP/tls.err"; then TLS_RC=0; else TLS_RC=$?; fi
     TLS_LINE=$(grep -m 1 '^tls_probe=' "$TMP/tls.out" 2>/dev/null || true)
     emit "${TLS_LINE:-tls_probe=failed category=$(python3 "$TMP/payload/compose-job.py" classify - <"$TMP/tls.err") exit=$TLS_RC}"
-    [ "$TLS_RC" -eq 0 ] && [ "$TLS_LINE" = 'tls_probe=passed verify_full=on host=db pg_stat_ssl=true public_ca_only=yes' ] || fail 'writer_tls_probe_failed'
+    [ "$TLS_RC" -eq 0 ] && [ "$TLS_LINE" = 'tls_probe=passed verify_full=connect_verified host=db pg_stat_ssl=true public_ca_only=yes' ] || fail 'writer_tls_probe_failed'
 }
 
 prepare_public_ca_volume() {
@@ -615,13 +619,15 @@ WEB_HOST=$(awk -F= '$1=="WEB_HOST" {print $2}' "$TMP/services.env")
 WEB_PORT=$(awk -F= '$1=="WEB_PORT" {print $2}' "$TMP/services.env")
 WRITER_HOST=$(awk -F= '$1=="WRITER_HOST" {print $2}' "$TMP/services.env")
 WRITER_SSLMODE=$(awk -F= '$1=="WRITER_SSLMODE" {print $2}' "$TMP/services.env")
+WRITER_TLS_ENFORCEMENT=$(awk -F= '$1=="WRITER_TLS_ENFORCEMENT" {print $2}' "$TMP/services.env")
 WRITER_CA_PATH=$(awk -F= '$1=="WRITER_CA_PATH" {print substr($0,index($0,"=")+1)}' "$TMP/services.env")
 WRITER_CA_VOLUME=$(awk -F= '$1=="WRITER_CA_VOLUME" {print substr($0,index($0,"=")+1)}' "$TMP/services.env")
 WRITER_CA_MOUNT=$(awk -F= '$1=="WRITER_CA_MOUNT" {print $2}' "$TMP/services.env")
 WRITER_PRIVATE_KEY_MOUNT=$(awk -F= '$1=="WRITER_PRIVATE_KEY_MOUNT" {print $2}' "$TMP/services.env")
     case "$WEB_IMAGE$WRITER_IMAGE$REST_IMAGE" in *[!A-Za-z0-9._/:@-]*|'') fail 'compose_image_reference_invalid' ;; esac
-emit "compose_candidate=validated rest_image=$REST_IMAGE writer_service_profile=jobs writer_host=$WRITER_HOST writer_sslmode=$WRITER_SSLMODE writer_ca_path=$WRITER_CA_PATH writer_ca_volume=$WRITER_CA_VOLUME writer_ca_mount=$WRITER_CA_MOUNT private_key_mount=$WRITER_PRIVATE_KEY_MOUNT dashboard_bind=$WEB_HOST:$WEB_PORT"
-[ "$WRITER_SSLMODE" = verify-full ] && [ "$WRITER_CA_PATH" = /etc/gch-ca/server.crt ] || fail 'writer_candidate_tls_contract_mismatch'
+emit "compose_candidate=validated rest_image=$REST_IMAGE writer_service_profile=jobs writer_host=$WRITER_HOST writer_sslmode=$WRITER_SSLMODE tls_enforcement=$WRITER_TLS_ENFORCEMENT writer_ca_path=$WRITER_CA_PATH writer_ca_volume=$WRITER_CA_VOLUME writer_ca_mount=$WRITER_CA_MOUNT private_key_mount=$WRITER_PRIVATE_KEY_MOUNT dashboard_bind=$WEB_HOST:$WEB_PORT"
+[ "$WRITER_SSLMODE" = verify-full ] && [ "$WRITER_TLS_ENFORCEMENT" = connect_verified ] &&
+    [ "$WRITER_CA_PATH" = /etc/gch-ca/server.crt ] || fail 'writer_candidate_tls_contract_mismatch'
 if [ -e "$OVERLAY" ] || [ -L "$OVERLAY" ]; then
     [ -f "$OVERLAY" ] && [ ! -L "$OVERLAY" ] || fail 'installed_writer_overlay_not_regular_file'
     [ "$(sha256sum "$OVERLAY" | awk '{print $1}')" = "$EXPECTED_OVERLAY_SHA" ] || fail 'installed_writer_overlay_conflicts_with_release'

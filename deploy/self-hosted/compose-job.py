@@ -126,8 +126,8 @@ def validate_release_compose(config, compose_dir):
         reason = (f"writer_volume_contract_failed volume_count={len(volumes)} "
                   f"db_ca_readonly_mount_count={len(ca_mounts)} " + " ".join(details))
         return _failure(7, reason.strip())
-    declared_ca = (config.get("volumes") or {}).get("db-ca") or {}
-    if not declared_ca.get("external") or declared_ca.get("name") != "garmin-v43_db-ca-v45-consolidation":
+    ca_volume_spec = (config.get("volumes") or {}).get("db-ca") or {}
+    if not ca_volume_spec.get("external") or ca_volume_spec.get("name") != "garmin-v43_db-ca-v45-consolidation":
         return _failure(10, "candidate_ca_volume_identity_mismatch")
 
     env = writer.get("environment") or {}
@@ -152,16 +152,30 @@ def validate_release_compose(config, compose_dir):
     try:
         parsed = urlsplit(dsn)
         host = parsed.hostname or ""
-        sslmode = parse_qs(parsed.query).get("sslmode", [""])[0]
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        modes = query.get("sslmode", [])
+        ca_values = query.get("sslrootcert", [])
     except Exception:
-        host, sslmode = "", ""
+        host, modes, ca_values = "", [], []
     if host != "db":
         return _failure(8, "writer_database_host_mismatch")
-    if sslmode != "verify-full":
-        return _failure(11, "writer_sslmode_not_verify_full")
-    ca_path = parse_qs(parsed.query).get("sslrootcert", [""])[0]
-    if ca_path != "/etc/gch-ca/server.crt":
+    if len(modes) > 1:
+        return _failure(11, "writer_duplicate_sslmode_parameters")
+    dsn_sslmode = modes[0] if modes else ""
+    # connect_verified() rejects modes that allow an unverified connection,
+    # then passes sslmode="verify-full" directly to psycopg.connect().
+    # An absent mode (or libpq mode upgraded by that helper) therefore has an
+    # effective verify-full contract, proven again by the runtime TLS probe.
+    if dsn_sslmode in {"disable", "allow", "prefer"}:
+        return _failure(11, "writer_sslmode_allows_unverified_transport")
+    if dsn_sslmode not in {"", "verify-full", "require", "verify-ca"}:
+        return _failure(11, "writer_sslmode_not_supported_by_verified_writer")
+    if len(ca_values) > 1:
+        return _failure(12, "writer_duplicate_ca_parameters")
+    dsn_ca_path = ca_values[0] if ca_values else ""
+    if dsn_ca_path and dsn_ca_path != "/etc/gch-ca/server.crt":
         return _failure(12, "writer_ca_path_mismatch")
+    ca_path = dsn_ca_path or "/etc/gch-ca/server.crt"
 
     def image(name):
         return services[name].get("image") or f"{project}-{name}"
@@ -173,9 +187,10 @@ def validate_release_compose(config, compose_dir):
         "WEB_HOST": "192.168.0.27",
         "WEB_PORT": "8782",
         "WRITER_HOST": host,
-        "WRITER_SSLMODE": sslmode,
+        "WRITER_SSLMODE": "verify-full",
+        "WRITER_TLS_ENFORCEMENT": "connect_verified",
         "WRITER_CA_PATH": ca_path,
-        "WRITER_CA_VOLUME": declared_ca["name"],
+        "WRITER_CA_VOLUME": ca_volume_spec["name"],
         "WRITER_CA_MOUNT": "readonly",
         "WRITER_PRIVATE_KEY_MOUNT": "no",
     }

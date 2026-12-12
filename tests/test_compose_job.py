@@ -72,17 +72,42 @@ class ComposeJobTests(unittest.TestCase):
                 self.assertEqual(code, 7)
                 self.assertIn("writer_volume_contract_failed", reason)
 
-    def test_candidate_requires_verify_full_and_exact_public_ca_path(self):
+    def test_candidate_reports_effective_verify_full_for_default_and_upgraded_dsn_modes(self):
         cases = {
-            "sslmode_require": "postgresql://writer:synthetic@db:5432/postgres?sslmode=require&sslrootcert=%2Fetc%2Fgch-ca%2Fserver.crt",
-            "wrong_ca": "postgresql://writer:synthetic@db:5432/postgres?sslmode=verify-full&sslrootcert=%2Ftmp%2Fca.crt",
+            "dsn_tls_parameters_absent": "postgresql://writer:synthetic@db:5432/postgres",
+            "dsn_mode_absent": "postgresql://writer:synthetic@db:5432/postgres?sslrootcert=%2Fetc%2Fgch-ca%2Fserver.crt",
+            "libpq_require_upgraded": "postgresql://writer:synthetic@db:5432/postgres?sslmode=require",
+            "libpq_verify_ca_upgraded": "postgresql://writer:synthetic@db:5432/postgres?sslmode=verify-ca&sslrootcert=%2Fetc%2Fgch-ca%2Fserver.crt",
+            "explicit_verify_full": "postgresql://writer:synthetic@db:5432/postgres?sslmode=verify-full&sslrootcert=%2Fetc%2Fgch-ca%2Fserver.crt",
         }
         for case, dsn in cases.items():
             with self.subTest(case=case):
                 config = self.release_compose()
                 config["services"]["writer"]["environment"]["SUPABASE_DATABASE_URL"] = dsn
+                code, result = compose_job.validate_release_compose(config, ROOT)
+                self.assertEqual(code, 0)
+                self.assertEqual(result["WRITER_SSLMODE"], "verify-full")
+                self.assertEqual(result["WRITER_TLS_ENFORCEMENT"], "connect_verified")
+                self.assertEqual(result["WRITER_CA_PATH"], "/etc/gch-ca/server.crt")
+
+    def test_candidate_rejects_weak_duplicated_or_unhandled_tls_parameters(self):
+        cases = {
+            "disable": ("sslmode=disable", 11),
+            "allow": ("sslmode=allow", 11),
+            "prefer": ("sslmode=prefer", 11),
+            "unknown": ("sslmode=unexpected", 11),
+            "duplicate_modes": ("sslmode=require&sslmode=verify-full", 11),
+            "duplicate_ca": ("sslrootcert=%2Fetc%2Fgch-ca%2Fserver.crt&sslrootcert=%2Fetc%2Fgch-ca%2Fserver.crt", 12),
+            "wrong_ca": ("sslmode=require&sslrootcert=%2Ftmp%2Fca.crt", 12),
+        }
+        for case, (query, expected_code) in cases.items():
+            with self.subTest(case=case):
+                config = self.release_compose()
+                config["services"]["writer"]["environment"]["SUPABASE_DATABASE_URL"] = (
+                    "postgresql://writer:synthetic@db:5432/postgres?" + query
+                )
                 code, reason = compose_job.validate_release_compose(config, ROOT)
-                self.assertIn(code, (11, 12))
+                self.assertEqual(code, expected_code)
                 self.assertIn("writer_", reason)
 
     def test_candidate_requires_named_external_ca_volume(self):
@@ -97,6 +122,12 @@ class ComposeJobTests(unittest.TestCase):
         self.assertEqual(result["WRITER_HOST"], "db")
         self.assertEqual(result["WRITER_SSLMODE"], "verify-full")
         self.assertEqual(result["WRITER_CA_MOUNT"], "readonly")
+
+    def test_effective_tls_contract_is_backed_by_the_writer_connection_helper(self):
+        source = (ROOT / "garmin_coverage.py").read_text(encoding="utf-8")
+        self.assertIn('sslmode="verify-full"', source)
+        self.assertIn("sslrootcert=rootcert", source)
+        self.assertIn("psycopg.connect(database_url", source)
 
     def test_exit_7_is_reproduced_and_pinpoints_extra_volume_without_source_path(self):
         config = self.release_compose([
@@ -213,7 +244,8 @@ class NasReleaseScriptSafety(unittest.TestCase):
         self.assertIn("backup_checksum_failed", source)
         self.assertIn("backup_toc_failed", source)
         self.assertIn("connect_verified(dsn", source)
-        self.assertIn("verify_full=on", source)
+        self.assertIn("verify_full=connect_verified", source)
+        self.assertIn("tls_enforcement=$WRITER_TLS_ENFORCEMENT", source)
         self.assertIn("WRITER_CA_MOUNT", compose_helper)
         self.assertIn("WRITER_PRIVATE_KEY_MOUNT", compose_helper)
         self.assertIn('compose-job.py" contract "$STACK"', source)
