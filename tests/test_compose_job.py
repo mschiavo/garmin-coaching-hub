@@ -26,13 +26,70 @@ class ComposeJobTests(unittest.TestCase):
                 "writer": {
                     "profiles": ["jobs"],
                     "environment": {"SUPABASE_DATABASE_URL":
-                                    "postgresql://writer:synthetic@db:5432/postgres?sslmode=verify-full"},
+                                    "postgresql://writer:synthetic@db:5432/postgres?sslmode=verify-full&sslrootcert=%2Fetc%2Fgch-ca%2Fserver.crt"},
                     "volumes": volumes if volumes is not None else [{
                         "type": "volume", "source": "db-ca", "target": "/etc/gch-ca", "read_only": True,
                     }],
                 },
             },
+            "volumes": {"db-ca": {
+                "external": True,
+                "name": "garmin-v43_db-ca-v45-consolidation",
+            }},
         }
+
+    def test_v45_baseline_without_ca_is_accepted_but_not_as_release_candidate(self):
+        old = self.release_compose([])
+        code, result = compose_job.validate_release_baseline(old)
+        self.assertEqual((code, result), (0, "production_baseline_identity_valid"))
+        code, reason = compose_job.validate_release_compose(old, ROOT)
+        self.assertEqual(code, 7)
+        self.assertIn("volume_count=0", reason)
+        self.assertIn("db_ca_readonly_mount_count=0", reason)
+
+    def test_ca_overlay_candidate_passes_contract(self):
+        candidate = self.release_compose([{
+            "type": "volume", "source": "db-ca", "target": "/etc/gch-ca", "read_only": True,
+        }])
+        code, result = compose_job.validate_release_compose(candidate, ROOT)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["WRITER_CA_VOLUME"], "garmin-v43_db-ca-v45-consolidation")
+        self.assertEqual(result["WRITER_CA_PATH"], "/etc/gch-ca/server.crt")
+
+    def test_ca_contract_rejects_missing_duplicate_writable_and_wrong_target_mounts(self):
+        cases = {
+            "missing": [],
+            "duplicate": [
+                {"type": "volume", "source": "db-ca", "target": "/etc/gch-ca", "read_only": True},
+                {"type": "volume", "source": "db-ca", "target": "/etc/gch-ca", "read_only": True},
+            ],
+            "writable": [{"type": "volume", "source": "db-ca", "target": "/etc/gch-ca", "read_only": False}],
+            "wrong_target": [{"type": "volume", "source": "db-ca", "target": "/etc/ssl/certs", "read_only": True}],
+        }
+        for case, volumes in cases.items():
+            with self.subTest(case=case):
+                code, reason = compose_job.validate_release_compose(self.release_compose(volumes), ROOT)
+                self.assertEqual(code, 7)
+                self.assertIn("writer_volume_contract_failed", reason)
+
+    def test_candidate_requires_verify_full_and_exact_public_ca_path(self):
+        cases = {
+            "sslmode_require": "postgresql://writer:synthetic@db:5432/postgres?sslmode=require&sslrootcert=%2Fetc%2Fgch-ca%2Fserver.crt",
+            "wrong_ca": "postgresql://writer:synthetic@db:5432/postgres?sslmode=verify-full&sslrootcert=%2Ftmp%2Fca.crt",
+        }
+        for case, dsn in cases.items():
+            with self.subTest(case=case):
+                config = self.release_compose()
+                config["services"]["writer"]["environment"]["SUPABASE_DATABASE_URL"] = dsn
+                code, reason = compose_job.validate_release_compose(config, ROOT)
+                self.assertIn(code, (11, 12))
+                self.assertIn("writer_", reason)
+
+    def test_candidate_requires_named_external_ca_volume(self):
+        config = self.release_compose()
+        config["volumes"]["db-ca"]["name"] = "unexpected-volume"
+        code, reason = compose_job.validate_release_compose(config, ROOT)
+        self.assertEqual((code, reason), (10, "candidate_ca_volume_identity_mismatch"))
 
     def test_release_compose_contract_accepts_ephemeral_jobs_writer_and_ca_only_mount(self):
         code, result = compose_job.validate_release_compose(self.release_compose(), ROOT)
@@ -160,7 +217,14 @@ class NasReleaseScriptSafety(unittest.TestCase):
         self.assertIn("WRITER_CA_MOUNT", compose_helper)
         self.assertIn("WRITER_PRIVATE_KEY_MOUNT", compose_helper)
         self.assertIn('compose-job.py" contract "$STACK"', source)
+        self.assertIn('compose-job.py" baseline <"$TMP/compose.json"', source)
         self.assertIn("compose_contract_detail=", source)
+        self.assertIn("compose_candidate --profile jobs config --format json", source)
+        self.assertIn("compose-v45-writer-ca.yaml", source)
+        self.assertIn("prepare_public_ca_volume", source)
+        self.assertIn("compose_overlay_previous_sha256", source)
+        self.assertIn("compose.v45-writer-ca.yaml", (ROOT / "deploy/self-hosted/run-writer.sh").read_text())
+        self.assertIn("ca_volume_contains_unexpected_or_private_material", source)
         self.assertIn("rollback_images", source)
         self.assertIn("writer_block_marker=retained", source)
         self.assertIn("application_rollback_failed_manual_attention_required", source)
@@ -194,7 +258,10 @@ class NasReleaseScriptSafety(unittest.TestCase):
         self.assertIn("writer_block_marker=removed_after_verified_completion", source)
 
         order = [
+            source.index("compose_v45_baseline=identity_verified"),
+            source.index("compose_candidate=validated"),
             source.index("backup=verified"),
+            source.index("prepare_public_ca_volume\n", source.index("backup=verified")),
             source.index('"$DOCKER" load -i'),
             source.index('"$DOCKER" tag "$WEB_ARTIFACT" "$WEB_IMAGE"'),
             source.index("\nverify_writer_tls\n", source.index("STAGE_NAME=load_release_images")),

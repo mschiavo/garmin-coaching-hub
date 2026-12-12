@@ -14,8 +14,9 @@ DOCKER=/var/packages/ContainerManager/target/usr/bin/docker
 PACKAGE_NAME=v45-data-consolidation-payload.tar
 WEB_ARTIFACT=gch-v45-web:dc5994b
 WRITER_ARTIFACT=gch-v45-writer:dc5994b
-EXPECTED_PACKAGE_SHA=0963d65bcac1e27a0fe76321e414ab3705f34a5634edffe49f19f569ff99c9b9
+EXPECTED_PACKAGE_SHA=c1a9c9815ffcc6a930fd6cbebdb067dae754c85691b954ab70297b43e440e3ac
 EXPECTED_IMAGES_SHA=61f20094b7637f0312b07ec2afc484f64d7680a66da6f232ad15bdf1ceadf4f3
+EXPECTED_OVERLAY_SHA=d8349d83770ee0558d3ca9db9267240b48ca0470da83a1486082bddee738eec9
 MIN_AVAILABLE_KIB=307200
 STOP_AVAILABLE_KIB=153600
 OPERATOR=${SUDO_USER:-slave}
@@ -38,6 +39,12 @@ ORIGIN_ROLLBACK=''
 ORIGIN_REPORT=''
 RECOVERY_ACTION=''
 EXPECTED_BASE_WEB_IMAGE=garmin-v45-web:nas
+OVERLAY=$STACK/compose.v45-writer-ca.yaml
+CANDIDATE_OVERLAY=''
+OVERLAY_EXISTED=0
+OVERLAY_SAVED=0
+OVERLAY_INSTALLED=0
+CA_VOLUME_CREATED=0
 
 OPHOME=$(awk -F: -v u="$OPERATOR" '$1==u {print $6}' /etc/passwd)
 [ "$(id -u)" -eq 0 ] || { echo 'blocked=requires_sudo'; exit 2; }
@@ -65,6 +72,10 @@ chown "$OPERATOR:$(id -gn "$OPERATOR")" "$REPORT"
 
 compose() {
     "$DOCKER" compose --project-name garmin-v43 --project-directory "$STACK" --file "$COMPOSE" "$@"
+}
+
+compose_candidate() {
+    "$DOCKER" compose --project-name garmin-v43 --project-directory "$STACK" --file "$COMPOSE" --file "$CANDIDATE_OVERLAY" "$@"
 }
 
 external_health_snapshot() {
@@ -127,6 +138,8 @@ restore_files() {
     if [ "$RUNNER_SAVED" -eq 1 ]; then cp -p "$ROLLBACK/run-writer.sh" "$SCRIPT_DIR/run-writer.sh" || return 1; fi
     if [ "$HELPER_EXISTED" -eq 1 ]; then cp -p "$ROLLBACK/compose-job.py" "$SCRIPT_DIR/compose-job.py" || return 1
     else rm -f "$SCRIPT_DIR/compose-job.py" || return 1; fi
+    if [ "$OVERLAY_SAVED" -eq 1 ]; then cp -p "$ROLLBACK/compose.v45-writer-ca.yaml" "$OVERLAY" || return 1
+    elif [ "$OVERLAY_INSTALLED" -eq 1 ]; then rm -f "$OVERLAY" || return 1; fi
     return 0
 }
 
@@ -173,6 +186,8 @@ validate_origin_snapshot() {
     ORIGIN_WRITER_TAG=$(state_value writer_rollback_tag "$ORIGIN_STATE") || return 1
     ORIGIN_RUNNER_SHA=$(state_value run_writer_previous_sha256 "$ORIGIN_STATE") || return 1
     ORIGIN_HELPER_SHA=$(state_value compose_helper_previous_sha256 "$ORIGIN_STATE" 2>/dev/null || true)
+    ORIGIN_OVERLAY_SHA=$(state_value compose_overlay_previous_sha256 "$ORIGIN_STATE" 2>/dev/null || true)
+    [ -n "$ORIGIN_OVERLAY_SHA" ] || ORIGIN_OVERLAY_SHA=absent
     [ "$ORIGIN_WEB_IMAGE" = "$WEB_IMAGE" ] && [ "$ORIGIN_WRITER_IMAGE" = "$WRITER_IMAGE" ] || return 1
     [ "$ORIGIN_WEB_TAG" = "gch-v45-rollback-web:$ORIGIN_TOKEN" ] || return 1
     [ "$ORIGIN_WRITER_TAG" = "gch-v45-rollback-writer:$ORIGIN_TOKEN" ] || return 1
@@ -181,6 +196,16 @@ validate_origin_snapshot() {
     valid_sha256 "$ORIGIN_RUNNER_SHA" || return 1
     [ -s "$ORIGIN_ROLLBACK/run-writer.sh" ] || return 1
     [ "$(sha256sum "$ORIGIN_ROLLBACK/run-writer.sh" | awk '{print $1}')" = "$ORIGIN_RUNNER_SHA" ] || return 1
+    case "$ORIGIN_OVERLAY_SHA" in
+        absent)
+            [ ! -e "$OVERLAY" ] || return 1
+            ;;
+        *)
+            valid_sha256 "$ORIGIN_OVERLAY_SHA" || return 1
+            [ -s "$ORIGIN_ROLLBACK/compose.v45-writer-ca.yaml" ] || return 1
+            [ "$(sha256sum "$ORIGIN_ROLLBACK/compose.v45-writer-ca.yaml" | awk '{print $1}')" = "$ORIGIN_OVERLAY_SHA" ] || return 1
+            ;;
+    esac
     case "$ORIGIN_WRITER_PRESENT" in
         1)
             printf '%s\n' "$ORIGIN_WRITER_ID" | grep -Eq '^sha256:[0-9a-f]{64}$' || return 1
@@ -209,6 +234,8 @@ restore_origin_snapshot() {
     fi
     cp -p "$ORIGIN_ROLLBACK/run-writer.sh" "$SCRIPT_DIR/run-writer.restore"
     mv -f "$SCRIPT_DIR/run-writer.restore" "$SCRIPT_DIR/run-writer.sh" || return 1
+    if [ "$ORIGIN_OVERLAY_SHA" = absent ]; then rm -f "$OVERLAY" || return 1
+    else cp -p "$ORIGIN_ROLLBACK/compose.v45-writer-ca.yaml" "$OVERLAY" || return 1; fi
     if [ "$ORIGIN_WRITER_PRESENT" -eq 1 ]; then
         mv -f "$SCRIPT_DIR/compose-job.restore" "$SCRIPT_DIR/compose-job.py" || return 1
     else
@@ -239,15 +266,20 @@ baseline_kind() {
         writer_tag_id=$("$DOCKER" image inspect --format '{{.Id}}' "$WRITER_IMAGE" 2>/dev/null || true)
         runner_sha=$(sha256sum "$SCRIPT_DIR/run-writer.sh" 2>/dev/null | awk '{print $1}')
         helper_sha=$(sha256sum "$SCRIPT_DIR/compose-job.py" 2>/dev/null | awk '{print $1}')
+        overlay_sha=$(sha256sum "$OVERLAY" 2>/dev/null | awk '{print $1}')
         payload_runner_sha=$(sha256sum "$TMP/payload/run-writer.sh" | awk '{print $1}')
         payload_helper_sha=$(sha256sum "$TMP/payload/compose-job.py" | awk '{print $1}')
+        payload_overlay_sha=$(sha256sum "$TMP/payload/compose-v45-writer-ca.yaml" | awk '{print $1}')
         if [ -n "$candidate_writer_id" ] && [ "$writer_tag_id" = "$candidate_writer_id" ] &&
-           [ "$runner_sha" = "$payload_runner_sha" ] && [ "$helper_sha" = "$payload_helper_sha" ]; then
+           [ "$runner_sha" = "$payload_runner_sha" ] && [ "$helper_sha" = "$payload_helper_sha" ] &&
+           [ "$overlay_sha" = "$payload_overlay_sha" ]; then
             BASELINE_KIND=candidate
         fi
     elif writer_tag_id=$("$DOCKER" image inspect --format '{{.Id}}' "$WRITER_IMAGE" 2>/dev/null) &&
          candidate_writer_id=$("$DOCKER" image inspect --format '{{.Id}}' "$WRITER_ARTIFACT" 2>/dev/null) &&
          [ "$writer_tag_id" = "$candidate_writer_id" ]; then
+        BASELINE_KIND=unknown
+    elif [ -e "$OVERLAY" ]; then
         BASELINE_KIND=unknown
     else
         BASELINE_KIND=verified
@@ -382,7 +414,9 @@ from garmin_coverage import connect_verified
 try:
  dsn=os.environ['SUPABASE_DATABASE_URL']; p=conninfo_to_dict(dsn)
  if p.get('host')!='db': print('tls_probe=blocked host_mismatch'); sys.exit(31)
- ca=p.get('sslrootcert') or '/etc/gch-ca/server.crt'
+ if p.get('sslmode')!='verify-full': print('tls_probe=blocked sslmode_mismatch'); sys.exit(35)
+ ca=p.get('sslrootcert') or ''
+ if ca!='/etc/gch-ca/server.crt': print('tls_probe=blocked ca_path_mismatch'); sys.exit(36)
  if not os.path.isfile(ca): print('tls_probe=blocked public_ca_missing'); sys.exit(32)
  with connect_verified(dsn,connect_timeout=8) as c:
   row=c.execute('SELECT ssl,version,current_database() FROM pg_stat_ssl JOIN pg_stat_activity USING(pid) WHERE pid=pg_backend_pid()').fetchone()
@@ -393,10 +427,74 @@ except Exception as exc:
  print('tls_probe=failed category='+type(exc).__name__); sys.exit(1)
 PY
 )
-    if compose --profile jobs run --rm --no-deps -T --entrypoint python writer -c "$TLS_PROBE" >"$TMP/tls.out" 2>"$TMP/tls.err"; then TLS_RC=0; else TLS_RC=$?; fi
+    if compose_candidate --profile jobs run --rm --no-deps -T --entrypoint python writer -c "$TLS_PROBE" >"$TMP/tls.out" 2>"$TMP/tls.err"; then TLS_RC=0; else TLS_RC=$?; fi
     TLS_LINE=$(grep -m 1 '^tls_probe=' "$TMP/tls.out" 2>/dev/null || true)
     emit "${TLS_LINE:-tls_probe=failed category=$(python3 "$TMP/payload/compose-job.py" classify - <"$TMP/tls.err") exit=$TLS_RC}"
     [ "$TLS_RC" -eq 0 ] && [ "$TLS_LINE" = 'tls_probe=passed verify_full=on host=db pg_stat_ssl=true public_ca_only=yes' ] || fail 'writer_tls_probe_failed'
+}
+
+prepare_public_ca_volume() {
+    STAGE_NAME=populate_public_ca_volume
+    DB_ID=$(compose ps -q db | sed -n '1p')
+    [ -n "$DB_ID" ] || fail 'database_container_missing_for_ca_capture'
+    DB_DATA_DIR=$(compose exec -T db psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SHOW data_directory') || fail 'database_data_directory_query_failed'
+    DB_CERT_PATH=$(compose exec -T db psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SHOW ssl_cert_file') || fail 'database_certificate_path_query_failed'
+    case "$DB_CERT_PATH" in /*) ;; *) DB_CERT_PATH=$DB_DATA_DIR/$DB_CERT_PATH ;; esac
+    "$DOCKER" exec "$DB_ID" openssl verify -purpose sslserver -verify_hostname db \
+        -CAfile "$DB_CERT_PATH" "$DB_CERT_PATH" >"$TMP/database-cert-verify.out" 2>"$TMP/database-cert-verify.err" ||
+        fail 'production_database_certificate_hostname_or_chain_invalid'
+    "$DOCKER" exec "$DB_ID" sh -c 'cat "$1"' sh "$DB_CERT_PATH" \
+        >"$TMP/server.crt" 2>"$TMP/database-cert-copy.err" ||
+        fail 'production_database_public_certificate_copy_failed'
+    [ -s "$TMP/server.crt" ] || fail 'production_database_public_certificate_empty'
+    chmod 0644 "$TMP/server.crt"
+    CA_CERT_SHA=$(sha256sum "$TMP/server.crt" | awk '{print $1}')
+    DB_RUNTIME_IMAGE=$("$DOCKER" inspect --format '{{.Image}}' "$DB_ID")
+    [ -n "$DB_RUNTIME_IMAGE" ] || fail 'database_runtime_image_unavailable_for_ca_copy'
+
+    if "$DOCKER" volume inspect "$WRITER_CA_VOLUME" >/dev/null 2>&1; then
+        volume_project=$("$DOCKER" volume inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$WRITER_CA_VOLUME") || fail 'ca_volume_labels_unavailable'
+        volume_key=$("$DOCKER" volume inspect --format '{{ index .Labels "com.docker.compose.volume" }}' "$WRITER_CA_VOLUME") || fail 'ca_volume_labels_unavailable'
+        [ "$volume_project" = garmin-v43 ] && [ "$volume_key" = db-ca ] || fail 'ca_volume_identity_conflict'
+    else
+        "$DOCKER" volume create --label com.docker.compose.project=garmin-v43 \
+            --label com.docker.compose.volume=db-ca "$WRITER_CA_VOLUME" >"$TMP/ca-volume-create.out" 2>"$TMP/ca-volume-create.err" ||
+            fail 'ca_volume_create_failed'
+        CA_VOLUME_CREATED=1
+    fi
+
+    "$DOCKER" run --rm --network none --read-only -v "$WRITER_CA_VOLUME:/etc/gch-ca:ro" \
+        --entrypoint /bin/sh "$DB_RUNTIME_IMAGE" -c \
+        'set -eu; n=0; for f in /etc/gch-ca/*; do [ -e "$f" ] || continue; [ "${f##*/}" = server.crt ] && [ -f "$f" ] && [ ! -L "$f" ] || exit 41; n=$((n+1)); done; [ "$n" -le 1 ]' \
+        >"$TMP/ca-volume-contents.out" 2>"$TMP/ca-volume-contents.err" || fail 'ca_volume_contains_unexpected_or_private_material'
+
+    if "$DOCKER" run --rm --network none --read-only -v "$WRITER_CA_VOLUME:/etc/gch-ca:ro" \
+        --entrypoint /bin/sh "$DB_RUNTIME_IMAGE" -c \
+        'test -s /etc/gch-ca/server.crt && sha256sum /etc/gch-ca/server.crt | awk "{print \$1}"' \
+        >"$TMP/ca-volume-existing.sha" 2>"$TMP/ca-volume-read.err"; then
+        EXISTING_CA_SHA=$(tr -d '\r\n' <"$TMP/ca-volume-existing.sha")
+        [ "$EXISTING_CA_SHA" = "$CA_CERT_SHA" ] || fail 'ca_volume_certificate_differs_from_live_postgres'
+    else
+        "$DOCKER" run --rm --network none --read-only -v "$WRITER_CA_VOLUME:/etc/gch-ca:ro" \
+            --entrypoint /bin/sh "$DB_RUNTIME_IMAGE" -c \
+            'for f in /etc/gch-ca/*; do [ -e "$f" ] || continue; printf "%s\n" "${f##*/}"; done' \
+            >"$TMP/ca-volume-entries.txt" 2>"$TMP/ca-volume-read.err" || fail 'ca_volume_read_failed'
+        [ ! -s "$TMP/ca-volume-entries.txt" ] || fail 'ca_volume_has_unexpected_contents'
+        "$DOCKER" run --rm --network none --read-only --user 0:0 -v "$WRITER_CA_VOLUME:/etc/gch-ca:rw" \
+            -v "$TMP/server.crt:/tmp/server.crt:ro" --entrypoint /bin/sh "$DB_RUNTIME_IMAGE" -c \
+            'set -eu; test -s /tmp/server.crt; test -z "$(find /etc/gch-ca -mindepth 1 -maxdepth 1 -print -quit)"; install -m 0444 /tmp/server.crt /etc/gch-ca/server.crt' \
+            >"$TMP/ca-volume-populate.out" 2>"$TMP/ca-volume-populate.err" || fail 'ca_volume_population_failed'
+    fi
+    VOLUME_CA_SHA=$("$DOCKER" run --rm --network none --read-only -v "$WRITER_CA_VOLUME:/etc/gch-ca:ro" \
+        --entrypoint /bin/sh "$DB_RUNTIME_IMAGE" -c \
+        'test -s /etc/gch-ca/server.crt && sha256sum /etc/gch-ca/server.crt | awk "{print \$1}"' \
+        2>"$TMP/ca-volume-final.err") || fail 'ca_volume_final_verification_failed'
+    [ "$VOLUME_CA_SHA" = "$CA_CERT_SHA" ] || fail 'ca_volume_certificate_sha256_mismatch'
+    CA_VOLUME_MODE=$("$DOCKER" run --rm --network none --read-only -v "$WRITER_CA_VOLUME:/etc/gch-ca:ro" \
+        --entrypoint /bin/sh "$DB_RUNTIME_IMAGE" -c 'stat -c %a /etc/gch-ca/server.crt' \
+        2>"$TMP/ca-volume-mode.err") || fail 'ca_volume_certificate_mode_unavailable'
+    [ "$CA_VOLUME_MODE" = 444 ] || fail 'ca_volume_certificate_not_readonly'
+    emit "writer_ca_volume=verified name=$WRITER_CA_VOLUME sha256=$CA_CERT_SHA mode=$CA_VOLUME_MODE public_certificate_only=yes source=live_postgres_certificate"
 }
 
 finish() {
@@ -427,6 +525,9 @@ finish() {
     elif [ "$BLOCKED_CREATED" -eq 1 ]; then
         if rm -f "$BLOCKED"; then emit 'writer_block_marker=removed_after_aborted_release'
         else rc=1; emit 'writer_block_marker=remove_failed_manual_attention_required'; fi
+    fi
+    if [ "$CA_VOLUME_CREATED" -eq 1 ] && [ "$SUCCESS" -ne 1 ]; then
+        emit 'writer_ca_volume=public_certificate_volume_created_by_aborted_release_retained_for_manual_review'
     fi
     if ! rm -rf "$TMP"; then rc=1; emit 'private_temp_cleanup=failed_manual_attention_required'; fi
     if [ "$rc" -eq 0 ] && [ "$SUCCESS" -eq 1 ]; then emit 'release=completed'; fi
@@ -468,7 +569,8 @@ grep -qx 'images.tar' "$TMP/package-files.txt" || fail 'package_missing_images'
 grep -qx 'run-writer.sh' "$TMP/package-files.txt" || fail 'package_missing_runner'
 grep -qx 'compose-job.py' "$TMP/package-files.txt" || fail 'package_missing_compose_helper'
 grep -qx 'release-marker.py' "$TMP/package-files.txt" || fail 'package_missing_release_marker_helper'
-[ "$(wc -l <"$TMP/package-files.txt" | tr -d ' ')" = 4 ] || fail 'package_contains_unexpected_files'
+grep -qx 'compose-v45-writer-ca.yaml' "$TMP/package-files.txt" || fail 'package_missing_writer_ca_overlay'
+[ "$(wc -l <"$TMP/package-files.txt" | tr -d ' ')" = 5 ] || fail 'package_contains_unexpected_files'
 mkdir "$TMP/payload"
 tar -xf "$PACKAGE" -C "$TMP/payload" || fail 'image_archive_extract_failed'
 actual=$(sha256sum "$TMP/payload/images.tar" | awk '{print $1}')
@@ -477,12 +579,28 @@ python3 - "$TMP/payload/release-marker.py" <<'PY' || fail 'release_marker_helper
 import pathlib,sys
 compile(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'),sys.argv[1],'exec')
 PY
+python3 - "$TMP/payload/compose-job.py" <<'PY' || fail 'compose_job_helper_invalid'
+import pathlib,sys
+compile(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'),sys.argv[1],'exec')
+PY
+CANDIDATE_OVERLAY=$TMP/payload/compose-v45-writer-ca.yaml
+[ "$(sha256sum "$CANDIDATE_OVERLAY" | awk '{print $1}')" = "$EXPECTED_OVERLAY_SHA" ] || fail 'writer_ca_overlay_sha256_mismatch'
 
 STAGE_NAME=compose_and_service_identity
 compose --profile jobs config --format json >"$TMP/compose.json" 2>"$TMP/compose.err" || fail 'compose_config_failed'
 chmod 0600 "$TMP/compose.json" "$TMP/compose.err"
+if python3 "$TMP/payload/compose-job.py" baseline <"$TMP/compose.json" >"$TMP/baseline.out" 2>"$TMP/baseline.err"; then
+    emit 'compose_v45_baseline=identity_verified;writer_ca_mount_not_required_on_old_file=yes'
+else
+    BASELINE_RC=$?
+    chmod 0600 "$TMP/baseline.err"
+    while IFS= read -r baseline_detail; do emit "compose_baseline_detail=$baseline_detail"; done <"$TMP/baseline.err"
+    fail "compose_baseline_failed_exit_$BASELINE_RC"
+fi
+compose_candidate --profile jobs config --format json >"$TMP/compose-candidate.json" 2>"$TMP/compose-candidate.err" || fail 'candidate_compose_render_failed'
+chmod 0600 "$TMP/compose-candidate.json" "$TMP/compose-candidate.err"
 if python3 "$TMP/payload/compose-job.py" contract "$STACK" \
-    <"$TMP/compose.json" >"$TMP/services.env" 2>"$TMP/contract.err"; then
+    <"$TMP/compose-candidate.json" >"$TMP/services.env" 2>"$TMP/contract.err"; then
     chmod 0600 "$TMP/services.env" "$TMP/contract.err"
 else
     CONTRACT_RC=$?
@@ -497,12 +615,30 @@ WEB_HOST=$(awk -F= '$1=="WEB_HOST" {print $2}' "$TMP/services.env")
 WEB_PORT=$(awk -F= '$1=="WEB_PORT" {print $2}' "$TMP/services.env")
 WRITER_HOST=$(awk -F= '$1=="WRITER_HOST" {print $2}' "$TMP/services.env")
 WRITER_SSLMODE=$(awk -F= '$1=="WRITER_SSLMODE" {print $2}' "$TMP/services.env")
+WRITER_CA_PATH=$(awk -F= '$1=="WRITER_CA_PATH" {print substr($0,index($0,"=")+1)}' "$TMP/services.env")
+WRITER_CA_VOLUME=$(awk -F= '$1=="WRITER_CA_VOLUME" {print substr($0,index($0,"=")+1)}' "$TMP/services.env")
 WRITER_CA_MOUNT=$(awk -F= '$1=="WRITER_CA_MOUNT" {print $2}' "$TMP/services.env")
 WRITER_PRIVATE_KEY_MOUNT=$(awk -F= '$1=="WRITER_PRIVATE_KEY_MOUNT" {print $2}' "$TMP/services.env")
-case "$WEB_IMAGE$WRITER_IMAGE$REST_IMAGE" in *[!A-Za-z0-9._/:@-]*|'') fail 'compose_image_reference_invalid' ;; esac
-emit "compose_project=garmin-v43 rest_image=$REST_IMAGE writer_service_profile=jobs writer_host=$WRITER_HOST writer_ca_mount=$WRITER_CA_MOUNT private_key_mount=$WRITER_PRIVATE_KEY_MOUNT dashboard_bind=$WEB_HOST:$WEB_PORT"
-[ "$WRITER_SSLMODE" = verify-full ] || fail 'writer_dsn_not_configured_verify_full'
+    case "$WEB_IMAGE$WRITER_IMAGE$REST_IMAGE" in *[!A-Za-z0-9._/:@-]*|'') fail 'compose_image_reference_invalid' ;; esac
+emit "compose_candidate=validated rest_image=$REST_IMAGE writer_service_profile=jobs writer_host=$WRITER_HOST writer_sslmode=$WRITER_SSLMODE writer_ca_path=$WRITER_CA_PATH writer_ca_volume=$WRITER_CA_VOLUME writer_ca_mount=$WRITER_CA_MOUNT private_key_mount=$WRITER_PRIVATE_KEY_MOUNT dashboard_bind=$WEB_HOST:$WEB_PORT"
+[ "$WRITER_SSLMODE" = verify-full ] && [ "$WRITER_CA_PATH" = /etc/gch-ca/server.crt ] || fail 'writer_candidate_tls_contract_mismatch'
+if [ -e "$OVERLAY" ] || [ -L "$OVERLAY" ]; then
+    [ -f "$OVERLAY" ] && [ ! -L "$OVERLAY" ] || fail 'installed_writer_overlay_not_regular_file'
+    [ "$(sha256sum "$OVERLAY" | awk '{print $1}')" = "$EXPECTED_OVERLAY_SHA" ] || fail 'installed_writer_overlay_conflicts_with_release'
+    OVERLAY_EXISTED=1
+    emit 'installed_writer_overlay=matches_release_candidate'
+else
+    OVERLAY_EXISTED=0
+    emit 'installed_writer_overlay=absent;baseline_writer_without_ca_is_expected=yes'
+fi
 recover_existing_marker
+if [ -e "$OVERLAY" ] || [ -L "$OVERLAY" ]; then
+    [ -f "$OVERLAY" ] && [ ! -L "$OVERLAY" ] || fail 'recovered_writer_overlay_not_regular_file'
+    [ "$(sha256sum "$OVERLAY" | awk '{print $1}')" = "$EXPECTED_OVERLAY_SHA" ] || fail 'recovered_writer_overlay_conflicts_with_release'
+    OVERLAY_EXISTED=1
+else
+    OVERLAY_EXISTED=0
+fi
 external_health_snapshot >"$TMP/external-before.txt"
 if ! external_health_valid "$TMP/external-before.txt"; then
     while IFS= read -r line; do emit "external_container_state=$line"; done <"$TMP/external-before.txt"
@@ -568,7 +704,7 @@ emit "previous_sync_status=${LAST_STATUS:-unrecorded}"
 STAGE_NAME=lock_and_backup
 mkdir -m 0700 "$ROLLBACK"
 compose exec -T db psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc 'SHOW server_version' >"$TMP/db-version.txt" || fail 'database_readonly_probe_failed'
-case "$(cat "$TMP/db-version.txt")" in 17.6*|17.6.*) ;; *) fail 'postgres_version_not_17_6' ;; esac
+case "$(cat "$TMP/db-version.txt")" in 17.6*) ;; *) fail 'postgres_version_not_17_6' ;; esac
 ACL=$(compose exec -T db psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -Atc "SELECT has_function_privilege('anon','public.planning_record_coach_decision_v1(text,uuid,text,uuid,text,text,text,text,date,date,text,jsonb)','EXECUTE')::text||'|'||has_function_privilege('authenticated','public.planning_record_coach_decision_v1(text,uuid,text,uuid,text,text,text,text,date,date,text,jsonb)','EXECUTE')::text||'|'||has_function_privilege('postgres','public.planning_record_coach_decision_v1(text,uuid,text,uuid,text,text,text,text,date,date,text,jsonb)','EXECUTE')::text||'|'||has_function_privilege('service_role','public.planning_record_coach_decision_v1(text,uuid,text,uuid,text,text,text,text,date,date,text,jsonb)','EXECUTE')::text") || fail 'coach_rpc_acl_query_failed'
 [ "$ACL" = 'false|true|true|true' ] || fail 'coach_rpc_acl_contract_changed'
 emit 'coach_rpc_acl=anon_denied_authenticated_postgres_service_role_allowed'
@@ -576,6 +712,10 @@ emit 'coach_rpc_acl=anon_denied_authenticated_postgres_service_role_allowed'
 # Snapshot host files and preserve old image IDs before changing image aliases.
 if [ -f "$SCRIPT_DIR/run-writer.sh" ]; then cp -p "$SCRIPT_DIR/run-writer.sh" "$ROLLBACK/run-writer.sh"; RUNNER_SAVED=1; else fail 'installed_writer_runner_missing'; fi
 if [ -f "$SCRIPT_DIR/compose-job.py" ]; then cp -p "$SCRIPT_DIR/compose-job.py" "$ROLLBACK/compose-job.py"; HELPER_EXISTED=1; fi
+if [ "$OVERLAY_EXISTED" -eq 1 ]; then
+    cp -p "$OVERLAY" "$ROLLBACK/compose.v45-writer-ca.yaml"
+    OVERLAY_SAVED=1
+fi
 
 STAGE_NAME=verified_backup
 BACKUP_RAW=$TMP/backup.raw
@@ -611,6 +751,11 @@ case "$BACKUP" in "$BACKUPS"/gch-*) ;; *) fail 'backup_path_not_published' ;; es
 compose exec -T db pg_restore --list <"$BACKUP/database.dump" >"$TMP/backup.toc" 2>"$TMP/backup.err" || fail 'backup_toc_failed'
 [ -s "$TMP/backup.toc" ] || fail 'backup_toc_empty'
 emit "backup=verified name=$(basename "$BACKUP") bytes=$(wc -c <"$BACKUP/database.dump" | tr -d ' ') sha256=$(sha256sum "$BACKUP/database.dump" | awk '{print $1}') toc=valid"
+
+# The old production Compose is validated as a baseline above. Only after a
+# complete verified backup do we populate the isolated public-CA volume used
+# by the separately rendered release candidate.
+prepare_public_ca_volume
 
 inventory() {
     "$DOCKER" exec "$DB_ID" psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -At <<'SQL'
@@ -669,6 +814,11 @@ if [ "$OLD_WRITER_PRESENT" -eq 1 ]; then "$DOCKER" tag "$OLD_WRITER_ID" "gch-v45
     printf 'backup=%s\ncron_sha256=%s\n' "$(basename "$BACKUP")" "$CRON_SHA"
     printf 'run_writer_previous_sha256=%s\n' "$(sha256sum "$ROLLBACK/run-writer.sh" | awk '{print $1}')"
     if [ "$HELPER_EXISTED" -eq 1 ]; then printf 'compose_helper_previous_sha256=%s\n' "$(sha256sum "$ROLLBACK/compose-job.py" | awk '{print $1}')"; else printf 'compose_helper_previous=absent\n'; fi
+    if [ "$OVERLAY_SAVED" -eq 1 ]; then
+        printf 'compose_overlay_previous_sha256=%s\n' "$(sha256sum "$ROLLBACK/compose.v45-writer-ca.yaml" | awk '{print $1}')"
+    else
+        printf 'compose_overlay_previous_sha256=absent\n'
+    fi
 } >"$ROLLBACK/rollback-state.txt"
 chmod 0600 "$ROLLBACK/rollback-state.txt"
 chown root:root "$ROLLBACK/rollback-state.txt"
@@ -684,6 +834,11 @@ chmod 0644 "$TMP/compose-job.new"
 mv "$TMP/run-writer.new" "$SCRIPT_DIR/run-writer.sh"
 RUNNER_SAVED=1
 mv "$TMP/compose-job.new" "$SCRIPT_DIR/compose-job.py"
+cp "$CANDIDATE_OVERLAY" "$TMP/compose-overlay.new"
+chmod 0644 "$TMP/compose-overlay.new"
+OVERLAY_INSTALLED=1
+mv "$TMP/compose-overlay.new" "$OVERLAY"
+emit 'writer_ca_overlay=installed_for_persistent_scheduled_jobs'
 
 verify_writer_tls
 

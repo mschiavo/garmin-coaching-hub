@@ -1,0 +1,11 @@
+services:
+  writer:
+    volumes:
+      - type: volume
+        source: db-ca
+        target: /etc/gch-ca
+        read_only: true
+volumes:
+  db-ca:
+    name: garmin-v43_db-ca-v45-consolidation
+    external: true

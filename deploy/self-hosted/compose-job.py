@@ -56,8 +56,7 @@ def _failure(code, reason):
     return code, reason
 
 
-def validate_release_compose(config, compose_dir):
-    """Validate the release contract and return only non-secret service metadata."""
+def _validate_baseline_identity(config):
     services = config.get("services", {})
     required = {"db", "auth", "rest", "api-gw", "web", "writer"}
     if not required.issubset(services):
@@ -72,11 +71,37 @@ def validate_release_compose(config, compose_dir):
     writer = services["writer"]
     if "jobs" not in writer.get("profiles", []):
         return _failure(5, "writer_jobs_profile_missing")
-    volumes = writer.get("volumes", [])
+    volumes = writer.get("volumes") or []
     if any("server.key" in str(volume).lower() or "/tls" in str(volume).lower()
            for volume in volumes):
         return _failure(6, "writer_private_key_mount_forbidden")
+    published = any(
+        isinstance(port, dict) and str(port.get("target")) == "8080"
+        and str(port.get("published")) == "8782" and port.get("host_ip") == "192.168.0.27"
+        for port in services["web"].get("ports", []) or []
+    )
+    if not published:
+        return _failure(9, "dashboard_lan_port_binding_mismatch")
+    return 0, (services, project, rest, writer)
+
+
+def validate_release_baseline(config):
+    """Check production identity without requiring the not-yet-installed CA mount."""
+    code, value = _validate_baseline_identity(config)
+    if code:
+        return code, value
+    return 0, "production_baseline_identity_valid"
+
+
+def validate_release_compose(config, compose_dir):
+    """Validate the CA-enabled candidate and return only non-secret metadata."""
+    code, value = _validate_baseline_identity(config)
+    if code:
+        return code, value
+    services, project, rest, writer = value
+    volumes = writer.get("volumes") or []
     ca_mounts = [volume for volume in volumes if isinstance(volume, dict)
+                 and volume.get("type") == "volume"
                  and volume.get("source") == "db-ca"
                  and volume.get("target") == "/etc/gch-ca"
                  and volume.get("read_only")]
@@ -101,6 +126,9 @@ def validate_release_compose(config, compose_dir):
         reason = (f"writer_volume_contract_failed volume_count={len(volumes)} "
                   f"db_ca_readonly_mount_count={len(ca_mounts)} " + " ".join(details))
         return _failure(7, reason.strip())
+    declared_ca = (config.get("volumes") or {}).get("db-ca") or {}
+    if not declared_ca.get("external") or declared_ca.get("name") != "garmin-v43_db-ca-v45-consolidation":
+        return _failure(10, "candidate_ca_volume_identity_mismatch")
 
     env = writer.get("environment") or {}
     dsn = env.get("SUPABASE_DATABASE_URL", "")
@@ -129,14 +157,11 @@ def validate_release_compose(config, compose_dir):
         host, sslmode = "", ""
     if host != "db":
         return _failure(8, "writer_database_host_mismatch")
-
-    published = any(
-        isinstance(port, dict) and str(port.get("target")) == "8080"
-        and str(port.get("published")) == "8782" and port.get("host_ip") == "192.168.0.27"
-        for port in services["web"].get("ports", []) or []
-    )
-    if not published:
-        return _failure(9, "dashboard_lan_port_binding_mismatch")
+    if sslmode != "verify-full":
+        return _failure(11, "writer_sslmode_not_verify_full")
+    ca_path = parse_qs(parsed.query).get("sslrootcert", [""])[0]
+    if ca_path != "/etc/gch-ca/server.crt":
+        return _failure(12, "writer_ca_path_mismatch")
 
     def image(name):
         return services[name].get("image") or f"{project}-{name}"
@@ -149,6 +174,8 @@ def validate_release_compose(config, compose_dir):
         "WEB_PORT": "8782",
         "WRITER_HOST": host,
         "WRITER_SSLMODE": sslmode,
+        "WRITER_CA_PATH": ca_path,
+        "WRITER_CA_VOLUME": declared_ca["name"],
         "WRITER_CA_MOUNT": "readonly",
         "WRITER_PRIVATE_KEY_MOUNT": "no",
     }
@@ -172,8 +199,20 @@ def release_contract_cli(compose_dir):
 def main() -> int:
     if sys.argv[1:2] == ["contract"] and len(sys.argv) == 3:
         return release_contract_cli(Path(sys.argv[2]))
+    if sys.argv[1:2] == ["baseline"] and len(sys.argv) == 2:
+        try:
+            config = json.load(sys.stdin)
+        except (json.JSONDecodeError, OSError):
+            print("compose_baseline_error=invalid_rendered_json", file=sys.stderr)
+            return 1
+        code, result = validate_release_baseline(config)
+        if code:
+            print(f"compose_baseline_error={result}", file=sys.stderr)
+            return code
+        print(f"compose_baseline={result}")
+        return 0
     if len(sys.argv) != 3 or sys.argv[1] not in {"image", "classify"}:
-        print("usage: compose-job.py image SERVICE | classify - | contract COMPOSE_DIR", file=sys.stderr)
+        print("usage: compose-job.py image SERVICE | classify - | baseline | contract COMPOSE_DIR", file=sys.stderr)
         return 2
     if sys.argv[1] == "image":
         try:

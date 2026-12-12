@@ -4,7 +4,12 @@ umask 077
 stack=${1:?Compose project directory required}
 mode=${2:-sync}
 compose() {
-    docker compose --project-directory "$stack" "$@"
+    if [ -s "$stack/compose.v45-writer-ca.yaml" ]; then
+        docker compose --project-name garmin-v43 --project-directory "$stack" --file "$stack/compose.yaml" \
+            --file "$stack/compose.v45-writer-ca.yaml" "$@"
+    else
+        docker compose --project-name garmin-v43 --project-directory "$stack" "$@"
+    fi
 }
 
 # Resolve the profile service's effective image without persisting Compose's
