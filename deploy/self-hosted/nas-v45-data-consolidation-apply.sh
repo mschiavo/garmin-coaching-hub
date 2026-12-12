@@ -2,6 +2,9 @@
 # One authorized, rollback-capable V4.5 consolidation release and one Garmin sync.
 set -eu
 umask 077
+SCRIPT_ARG=$0
+SCRIPT_NAME=$(basename "$SCRIPT_ARG")
+RELEASE_DIR=$(CDPATH= cd -P "$(dirname "$SCRIPT_ARG")" 2>/dev/null && pwd) || { echo 'blocked=release_script_directory_unavailable'; exit 2; }
 SIMULATION=${GCH_RELEASE_SIMULATION:-0}
 if [ "$SIMULATION" = 1 ]; then
     SIM_ID=${GCH_SIMULATION_ID:-}
@@ -44,6 +47,13 @@ else
     export PATH=/var/packages/ContainerManager/target/usr/bin:/usr/syno/bin:/usr/bin:/bin
 fi
 
+if [ "$SIMULATION" = 1 ]; then
+    STAGE_REAL=$(CDPATH= cd -P "$STAGE" 2>/dev/null && pwd) || { echo 'blocked=simulation_stage_unavailable'; exit 2; }
+    [ "$STAGE_REAL" = "$RELEASE_DIR" ] || { echo 'blocked=simulation_script_stage_mismatch'; exit 2; }
+else
+    STAGE=$RELEASE_DIR
+fi
+
 STACK=$TARGET/stack
 COMPOSE=$STACK/compose.yaml
 BACKUPS=$TARGET/backups
@@ -79,28 +89,12 @@ OVERLAY_INSTALLED=0
 CA_VOLUME_CREATED=0
 
 if [ "$SIMULATION" != 1 ]; then OPHOME=$(awk -F: -v u="$OPERATOR" '$1==u {print $6}' /etc/passwd); fi
-[ "$(id -u)" -eq 0 ] || { echo 'blocked=requires_sudo'; exit 2; }
-[ -n "$OPHOME" ] && [ -d "$OPHOME/.gch-v43-deploy" ] || { echo 'blocked=operator_staging_missing'; exit 2; }
-PREVIOUS_STAGE=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b
-if [ "$SIMULATION" != 1 ]; then STAGE=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b-20261212-final; fi
-[ -d "$STAGE" ] || { echo 'blocked=release_package_staging_missing'; exit 2; }
+LEGACY_REPORT_DIR=$OPHOME/.gch-v43-deploy/v45-data-consolidation-5994b
 PACKAGE=$STAGE/$PACKAGE_NAME
-[ "${1:-}" = apply ] || { echo 'blocked=explicit_apply_argument_required'; exit 2; }
-[ -s "$COMPOSE" ] && [ -x "$DOCKER" ] || { echo 'blocked=compose_or_docker_missing'; exit 2; }
-[ -s "$PACKAGE" ] || { echo 'blocked=release_package_missing'; exit 2; }
 SCRIPT_DIR=$STACK/source/deploy/self-hosted
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)-$$
 REPORT=$STAGE/v45-consolidation-$STAMP.txt
 ROLLBACK=$TARGET/rollback/v45-data-consolidation-$STAMP
-LOGDIR=$TARGET/job-logs
-mkdir -p "$LOGDIR" "$TARGET/rollback"
-chmod 0700 "$LOGDIR" "$TARGET/rollback"
-TMP=$(mktemp -d "$TARGET/.v45-consolidation-$STAMP.XXXXXXXX")
-chmod 0700 "$TMP"
-exec 3>&1
-exec >"$REPORT" 2>&1
-chmod 0600 "$REPORT"
-chown "$OPERATOR:$(id -gn "$OPERATOR")" "$REPORT"
 
 compose() {
     "$DOCKER" compose --project-name "$PROJECT" --project-directory "$STACK" --file "$COMPOSE" "$@"
@@ -154,6 +148,78 @@ run_writer_guarded() {
 
 emit() { printf '%s | %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 fail() { emit "STOP stage=$STAGE_NAME reason=$*"; exit 1; }
+
+verify_package_integrity() {
+    [ -d "$STAGE" ] && [ ! -L "$STAGE" ] || fail 'release_package_staging_missing_or_symlink'
+    [ -f "$PACKAGE" ] && [ ! -L "$PACKAGE" ] && [ -s "$PACKAGE" ] || fail 'release_package_missing_or_invalid'
+    [ -f "$STAGE/RELEASE-MANIFEST.txt" ] && [ ! -L "$STAGE/RELEASE-MANIFEST.txt" ] || fail 'release_manifest_missing_or_invalid'
+    [ -f "$STAGE/SHA256SUMS" ] && [ ! -L "$STAGE/SHA256SUMS" ] || fail 'release_checksum_manifest_missing_or_invalid'
+    PACKAGE_ACTUAL_SHA=$(sha256sum "$PACKAGE" | awk '{print $1}') || fail 'package_sha256_unavailable'
+    [ "$PACKAGE_ACTUAL_SHA" = "$EXPECTED_PACKAGE_SHA" ] || fail 'package_sha256_mismatch'
+    (cd "$STAGE" && sha256sum -c SHA256SUMS >/dev/null) || fail 'release_manifest_checksum_failed'
+    SCRIPT_FILE=$RELEASE_DIR/$SCRIPT_NAME
+    [ -f "$SCRIPT_FILE" ] && [ ! -L "$SCRIPT_FILE" ] || fail 'release_script_missing_or_symlink'
+    actual_script_sha=$(sha256sum "$SCRIPT_FILE" | awk '{print $1}') || fail 'release_script_sha256_unavailable'
+    grep -Fx "release=v4.5-data-consolidation" "$STAGE/RELEASE-MANIFEST.txt" >/dev/null || fail 'release_manifest_release_mismatch'
+    grep -Fx "payload_sha256=$EXPECTED_PACKAGE_SHA" "$STAGE/RELEASE-MANIFEST.txt" >/dev/null || fail 'release_manifest_payload_mismatch'
+    grep -Fx "images_sha256=$EXPECTED_IMAGES_SHA" "$STAGE/RELEASE-MANIFEST.txt" >/dev/null || fail 'release_manifest_images_mismatch'
+    grep -Fx "writer_ca_overlay_sha256=$EXPECTED_OVERLAY_SHA" "$STAGE/RELEASE-MANIFEST.txt" >/dev/null || fail 'release_manifest_overlay_mismatch'
+    grep -Fx "admin_script_sha256=$actual_script_sha" "$STAGE/RELEASE-MANIFEST.txt" >/dev/null || fail 'release_manifest_script_mismatch'
+    tar -tf "$PACKAGE" >"$TMP/package-files.txt" || fail 'package_archive_invalid'
+    grep -qx 'images.tar' "$TMP/package-files.txt" || fail 'package_missing_images'
+    grep -qx 'run-writer.sh' "$TMP/package-files.txt" || fail 'package_missing_runner'
+    grep -qx 'compose-job.py' "$TMP/package-files.txt" || fail 'package_missing_compose_helper'
+    grep -qx 'release-marker.py' "$TMP/package-files.txt" || fail 'package_missing_release_marker_helper'
+    grep -qx 'compose-v45-writer-ca.yaml' "$TMP/package-files.txt" || fail 'package_missing_writer_ca_overlay'
+    grep -qx 'external-health.py' "$TMP/package-files.txt" || fail 'package_missing_external_health_helper'
+    [ "$(wc -l <"$TMP/package-files.txt" | tr -d ' ')" = 6 ] || fail 'package_contains_unexpected_files'
+    mkdir "$TMP/payload"
+    tar -xf "$PACKAGE" -C "$TMP/payload" || fail 'image_archive_extract_failed'
+    IMAGES_ACTUAL_SHA=$(sha256sum "$TMP/payload/images.tar" | awk '{print $1}') || fail 'images_sha256_unavailable'
+    [ "$IMAGES_ACTUAL_SHA" = "$EXPECTED_IMAGES_SHA" ] || fail 'images_sha256_mismatch'
+    for helper in release-marker.py compose-job.py external-health.py; do
+        python3 - "$TMP/payload/$helper" <<'PY' || fail "${helper}_invalid"
+import pathlib,sys
+compile(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'),sys.argv[1],'exec')
+PY
+    done
+    CANDIDATE_OVERLAY=$TMP/payload/compose-v45-writer-ca.yaml
+    EXTERNAL_HEALTH_HELPER=$TMP/payload/external-health.py
+    OVERLAY_ACTUAL_SHA=$(sha256sum "$CANDIDATE_OVERLAY" | awk '{print $1}') || fail 'writer_ca_overlay_sha256_unavailable'
+    [ "$OVERLAY_ACTUAL_SHA" = "$EXPECTED_OVERLAY_SHA" ] || fail 'writer_ca_overlay_sha256_mismatch'
+    emit "package_integrity=passed release_dir=$STAGE payload_sha256=$PACKAGE_ACTUAL_SHA"
+}
+
+if [ "${1:-}" = verify-package ]; then
+    [ "$#" -eq 1 ] || { echo 'blocked=verify_package_arguments_invalid'; exit 2; }
+    STAGE_NAME=package_integrity
+    TMP=$(mktemp -d "${TMPDIR:-/tmp}/gch-v45-package-check.XXXXXXXX") || { echo 'blocked=temporary_directory_unavailable'; exit 2; }
+    chmod 0700 "$TMP"
+    PYTHON_VERSION=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) || { rm -rf "$TMP"; echo 'blocked=host_python3_runtime_unavailable'; exit 2; }
+    PYTHON_MAJOR=$(printf '%s' "$PYTHON_VERSION" | cut -d. -f1)
+    PYTHON_MINOR=$(printf '%s' "$PYTHON_VERSION" | cut -d. -f2)
+    case "$PYTHON_MAJOR:$PYTHON_MINOR" in *[!0-9:]*) rm -rf "$TMP"; echo 'blocked=host_python3_version_unparseable'; exit 2 ;; esac
+    [ "$PYTHON_MAJOR" -gt 3 ] || { [ "$PYTHON_MAJOR" -eq 3 ] && [ "$PYTHON_MINOR" -ge 8 ]; } || { rm -rf "$TMP"; echo 'blocked=host_python3_8_or_newer_required_for_release_helpers'; exit 2; }
+    verify_package_integrity
+    rm -rf "$TMP"
+    exit 0
+fi
+
+[ "${1:-}" = apply ] || { echo 'blocked=explicit_apply_argument_required'; exit 2; }
+[ "$(id -u)" -eq 0 ] || { echo 'blocked=requires_sudo'; exit 2; }
+[ -n "$OPHOME" ] && [ -d "$OPHOME/.gch-v43-deploy" ] || { echo 'blocked=operator_staging_missing'; exit 2; }
+[ -s "$COMPOSE" ] && [ -x "$DOCKER" ] || { echo 'blocked=compose_or_docker_missing'; exit 2; }
+[ -d "$STAGE" ] || { echo 'blocked=release_package_staging_missing'; exit 2; }
+[ -s "$PACKAGE" ] || { echo 'blocked=release_package_missing'; exit 2; }
+LOGDIR=$TARGET/job-logs
+mkdir -p "$LOGDIR" "$TARGET/rollback"
+chmod 0700 "$LOGDIR" "$TARGET/rollback"
+TMP=$(mktemp -d "$TARGET/.v45-consolidation-$STAMP.XXXXXXXX")
+chmod 0700 "$TMP"
+exec 3>&1
+exec >"$REPORT" 2>&1
+chmod 0600 "$REPORT"
+chown "$OPERATOR:$(id -gn "$OPERATOR")" "$REPORT"
 record_sync_failure() {
     reason=$1
     printf '%s sync FAILED exit=%s log=%s\n' "$(date -u +%FT%TZ)" "$reason" "$(basename "$SAFE_LOG")" >>"$TARGET/job-status.log"
@@ -339,7 +405,7 @@ recover_existing_marker() {
             [ -d "$candidate_dir" ] || continue
             candidate_token=${candidate_dir##*/v45-data-consolidation-}
             candidate_report=$STAGE/v45-consolidation-$candidate_token.txt
-            [ -f "$candidate_report" ] || candidate_report=$PREVIOUS_STAGE/v45-consolidation-$candidate_token.txt
+            [ -f "$candidate_report" ] || candidate_report=$LEGACY_REPORT_DIR/v45-consolidation-$candidate_token.txt
             if [ -f "$candidate_report" ] && grep -q 'application_rollback_failed_manual_attention_required' "$candidate_report"; then
                 failed_snapshots=$((failed_snapshots + 1))
                 ORIGIN_TOKEN=$candidate_token
@@ -361,7 +427,7 @@ recover_existing_marker() {
     fi
     if [ -n "$ORIGIN_TOKEN" ]; then
         ORIGIN_REPORT=$STAGE/v45-consolidation-$ORIGIN_TOKEN.txt
-        [ -f "$ORIGIN_REPORT" ] || ORIGIN_REPORT=$PREVIOUS_STAGE/v45-consolidation-$ORIGIN_TOKEN.txt
+        [ -f "$ORIGIN_REPORT" ] || ORIGIN_REPORT=$LEGACY_REPORT_DIR/v45-consolidation-$ORIGIN_TOKEN.txt
         ORIGIN_ROLLBACK=$TARGET/rollback/v45-data-consolidation-$ORIGIN_TOKEN
     else
         ORIGIN_REPORT=''
@@ -615,35 +681,7 @@ else
 fi
 
 STAGE_NAME=package_integrity
-actual=$(sha256sum "$PACKAGE" | awk '{print $1}')
-[ "$actual" = "$EXPECTED_PACKAGE_SHA" ] || fail 'package_sha256_mismatch'
-tar -tf "$PACKAGE" >"$TMP/package-files.txt"
-grep -qx 'images.tar' "$TMP/package-files.txt" || fail 'package_missing_images'
-grep -qx 'run-writer.sh' "$TMP/package-files.txt" || fail 'package_missing_runner'
-grep -qx 'compose-job.py' "$TMP/package-files.txt" || fail 'package_missing_compose_helper'
-grep -qx 'release-marker.py' "$TMP/package-files.txt" || fail 'package_missing_release_marker_helper'
-grep -qx 'compose-v45-writer-ca.yaml' "$TMP/package-files.txt" || fail 'package_missing_writer_ca_overlay'
-grep -qx 'external-health.py' "$TMP/package-files.txt" || fail 'package_missing_external_health_helper'
-[ "$(wc -l <"$TMP/package-files.txt" | tr -d ' ')" = 6 ] || fail 'package_contains_unexpected_files'
-mkdir "$TMP/payload"
-tar -xf "$PACKAGE" -C "$TMP/payload" || fail 'image_archive_extract_failed'
-actual=$(sha256sum "$TMP/payload/images.tar" | awk '{print $1}')
-[ "$actual" = "$EXPECTED_IMAGES_SHA" ] || fail 'images_sha256_mismatch'
-python3 - "$TMP/payload/release-marker.py" <<'PY' || fail 'release_marker_helper_invalid'
-import pathlib,sys
-compile(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'),sys.argv[1],'exec')
-PY
-python3 - "$TMP/payload/compose-job.py" <<'PY' || fail 'compose_job_helper_invalid'
-import pathlib,sys
-compile(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'),sys.argv[1],'exec')
-PY
-python3 - "$TMP/payload/external-health.py" <<'PY' || fail 'external_health_helper_invalid'
-import pathlib,sys
-compile(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'),sys.argv[1],'exec')
-PY
-CANDIDATE_OVERLAY=$TMP/payload/compose-v45-writer-ca.yaml
-EXTERNAL_HEALTH_HELPER=$TMP/payload/external-health.py
-[ "$(sha256sum "$CANDIDATE_OVERLAY" | awk '{print $1}')" = "$EXPECTED_OVERLAY_SHA" ] || fail 'writer_ca_overlay_sha256_mismatch'
+verify_package_integrity
 
 STAGE_NAME=compose_and_service_identity
 compose --profile jobs config --format json >"$TMP/compose.json" 2>"$TMP/compose.err" || fail 'compose_config_failed'

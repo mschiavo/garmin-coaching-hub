@@ -24,6 +24,8 @@ python3 -c 'import sys; assert sys.version_info[:2] == (3, 8), sys.version'
 docker compose version | grep -q 'v2\.20\.1' || { echo 'rehearsal_compose_version_mismatch' >&2; exit 2; }
 echo "rehearsal_runtime=python_$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])') compose_$(docker compose version --short)"
 
+sh /repo/tests/staging/v45_package_integrity_paths.sh /repo
+
 SIM_ROOT=/tmp/gch-v45-release-rehearsal
 RUN_TOKEN=${GCH_REHEARSAL_RUN_TOKEN:-$(date -u +%H%M%S)-$$}
 RUNNER_NAME=gch-v45-release-e2e-$RUN_TOKEN
@@ -346,16 +348,14 @@ EOF
     images_sha=$(sha256sum "$stage/images.tar" | awk '{print $1}')
     overlay_sha=$(sha256sum "$stage/compose-v45-writer-ca.yaml" | awk '{print $1}')
     apply_sha=$(sha256sum "$stage/apply.sh" | awk '{print $1}')
-    cat >"$stage/MANIFEST.txt" <<EOF
-simulation_package=yes
-project=$project
-package_sha256=$package_sha
+    cat >"$stage/RELEASE-MANIFEST.txt" <<EOF
+release=v4.5-data-consolidation
+payload_sha256=$package_sha
 images_sha256=$images_sha
-overlay_sha256=$overlay_sha
+writer_ca_overlay_sha256=$overlay_sha
 admin_script_sha256=$apply_sha
-real_garmin=no
-production=no
 EOF
+    (cd "$stage" && sha256sum v45-data-consolidation-payload.tar apply.sh RELEASE-MANIFEST.txt >SHA256SUMS)
     export GCH_RELEASE_SIMULATION=1 GCH_SIMULATION_ID="$id" GCH_SIMULATION_PROJECT="$project"
     export GCH_SIM_WEB_ARTIFACT="$web_artifact" GCH_SIM_WRITER_ARTIFACT="$writer_artifact"
     export GCH_SIM_PACKAGE_SHA256="$package_sha" GCH_SIM_IMAGES_SHA256="$images_sha" GCH_SIM_OVERLAY_SHA256="$overlay_sha"
