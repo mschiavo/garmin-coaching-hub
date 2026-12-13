@@ -173,6 +173,47 @@
 .v4-fixture .v4-metric-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .v4-fixture .v4-preview-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: start; }
 
+.performance-insights { display: grid; gap: 16px; min-width: 0; }
+.performance-insights__summary { align-items: stretch; }
+.performance-insights__summary .v4-metric-card { min-width: 0; }
+.performance-insights__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; min-width: 0; }
+.performance-insights__grid > * { min-width: 0; }
+.performance-insights__comparison { display: grid; gap: 12px; }
+.performance-insights__comparison > div { border-top: 1px solid var(--border-subtle); padding-top: 10px; }
+.performance-insights__comparison h3 { margin-bottom: 5px; font-size: 13px; }
+.performance-insights__comparison p, .performance-insights__caveat,
+.performance-insights__prediction p, .performance-insights__method p { color: var(--text-secondary); font-size: 12px; line-height: 1.55; }
+.performance-insights__recovery { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.performance-insights__recovery article { display: grid; gap: 5px; min-width: 0; border: 1px solid var(--border-subtle); border-radius: 12px; padding: 12px; background: var(--surface-elevated); }
+.performance-insights__recovery article > strong { color: var(--text-secondary); font-size: 12px; }
+.performance-insights__recovery article > span { font-size: 18px; font-weight: 750; }
+.performance-insights__recovery small { display: flex; align-items: center; gap: 4px; color: var(--text-secondary); font-size: 10px; line-height: 1.45; }
+.performance-insights__prediction { display: grid; gap: 12px; }
+.performance-insights__prediction label { display: grid; gap: 6px; color: var(--text-secondary); font-size: 12px; }
+.performance-insights__prediction select { width: 100%; min-height: 42px; border: 1px solid var(--border-subtle); border-radius: 9px; padding: 8px; color: var(--text-primary); background: var(--surface-elevated); }
+.performance-insights__confirm { grid-template-columns: auto minmax(0, 1fr); align-items: start; }
+.performance-insights__confirm input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent-primary); }
+.performance-insights__method { border: 1px solid var(--border-subtle); border-radius: 14px; padding: 14px 16px; background: var(--surface-panel); }
+.performance-insights__method summary { cursor: pointer; color: var(--accent-primary); font-size: 12px; font-weight: 750; }
+.performance-insights__method p { margin: 12px 0 0; }
+.performance-insights table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.performance-insights th, .performance-insights td { padding: 9px 7px; border-bottom: 1px solid var(--border-subtle); text-align: left; }
+.performance-insights th { color: var(--text-secondary); font-size: 10px; }
+.performance-insights__scroll-hint { display: none; color: var(--text-secondary); font-size: 10px; padding: 3px 0 7px; }
+
+@media (max-width: 800px) {
+  .performance-insights__grid { grid-template-columns: minmax(0, 1fr); }
+  .performance-insights__recovery { grid-template-columns: minmax(0, 1fr); }
+  .performance-insights .v4-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 430px) {
+  .performance-insights .v4-metric-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 650px) {
+  .performance-insights__scroll-hint { display: block; }
+  .performance-insights__table-scroll table { min-width: 470px; }
+}
+
 @media (max-width: 1100px) {
   .v4-dashboard-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .v4-dashboard-grid--primary > *, .v4-dashboard-grid--middle > *, .v4-dashboard-grid--bottom > * { grid-column: span 12; }
