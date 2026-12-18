@@ -1,0 +1,5 @@
+Estrarre nella radice del repository.
+Sul branch feature/community-v3-beta, con working tree tracciato pulito, eseguire:
+python tools/apply_v315_community_beta.py
+Controllare git diff. Usare Node.js 22. Eseguire npm ci e npm run build in dashboard; dalla radice python -m unittest discover -s tests -v.
+Non eseguire sul branch main.
