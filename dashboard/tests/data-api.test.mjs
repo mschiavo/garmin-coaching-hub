@@ -49,6 +49,21 @@ test('reads bigint keysets over 2000 and reconciles the final count', async () =
   assert.ok(archive.acquired.start < archive.requested.start);
 });
 
+test('preserves moving duration separately when the RPC supplies it and rejects malformed values', async () => {
+  const row = { ...activities[0], moving_duration_s: 1754 };
+  const oneMeta = { ...meta, activities: { min: date, max: date, count: 1 } };
+  const rpc = (name) => name === 'dashboard_metadata_v2' ? success(oneMeta) :
+    name === 'dashboard_activities_v2' ? success({ rows: [row], has_more: false, revision: '1', count: 1, limit: 250, next_cursor: null }) :
+      success({ rows: [], has_more: false, revision: '1', count: 0, limit: 250, next_cursor: null });
+  const archive = await readArchive(rpc, '30', today, signal());
+  assert.equal(archive.activities[0].duration_s, 1800);
+  assert.equal(archive.activities[0].moving_duration_s, 1754);
+  const malformed = (name) => name === 'dashboard_metadata_v2' ? success(oneMeta) :
+    name === 'dashboard_activities_v2' ? success({ rows: [{ ...row, moving_duration_s: '1754' }], has_more: false, revision: '1', count: 1, limit: 250, next_cursor: null }) :
+      success({ rows: [], has_more: false, revision: '1', count: 0, limit: 250, next_cursor: null });
+  await assert.rejects(() => readArchive(malformed, '30', today, signal()), { code: 'schema' });
+});
+
 test('falls back on missing metadata only', async () => {
   for (const [code, status, expected] of [['PGRST202',404,true], ['42501',403,false],
     ['PGRST202',401,false], ['PGRST202',500,false], ['ETIMEDOUT',504,false]]) {

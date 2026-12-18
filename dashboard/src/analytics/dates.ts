@@ -12,7 +12,7 @@ export const extendedFields = [
   ['hr_zone_5_s', 'Tempo in zona FC 5', 's'],
 ] as const;
 export type ActivityRow = { id: number | string; date: string; type: string | null; name: string | null; distance_m: number | null; duration_s: number | null; average_hr: number | null } &
-  Partial<Record<typeof extendedFields[number][0], number | null>>;
+  Partial<Record<typeof extendedFields[number][0], number | null>> & { moving_duration_s?: number | null };
 export type DailyRow = { date: string; sleep_h: number | null; hrv: number | null; resting_hr: number | null; stress: number | null; bb_charged: number | null; bb_drained: number | null; steps: number | null };
 export type Period = { start: string; end: string };
 

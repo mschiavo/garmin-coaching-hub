@@ -89,17 +89,22 @@ test('recovery requires source coverage and enough verified personal baseline sa
   assert.equal(result?.baselineCount, 28);
 });
 
-test('race projections exclude easy runs and require an explicitly named, verified race/test reference', () => {
+test('race/test candidates include named efforts and standard road distances for review, never as automatic confirmation', () => {
   const runs = [
     { id: '1', date: '2026-12-01', name: 'Corsa facile', type: 'running', distance_m: 5000, duration_s: 1800, average_hr: 140 },
     { id: '2', date: '2026-12-02', name: 'Test 5 km', type: 'running', distance_m: 5000, duration_s: 1500, average_hr: 170 },
     { id: '3', date: '2026-12-02', name: 'Gara senza distanza', type: 'running', distance_m: null, duration_s: 1500, average_hr: 170 },
+    { id: '4', date: '2026-12-03', name: 'Corsa senza etichetta', type: 'running', distance_m: 9999, duration_s: 3300, average_hr: 165 },
+    { id: '5', date: '2026-12-03', name: 'Trail 10 km', type: 'trail_running', distance_m: 10000, duration_s: 4000, average_hr: 160 },
+    { id: '6', date: '2026-12-04', name: 'Test 5 km fuori copertura', type: 'running', distance_m: 5000, duration_s: 1500, average_hr: 170 },
   ];
-  const candidates = raceTestCandidates(runs, { start: '2026-09-01', end: today }, covered);
-  assert.deepEqual(candidates.map(row => row.id), ['2']);
+  const candidates = raceTestCandidates(runs, { start: '2026-09-01', end: today }, ({ start }) => start !== '2026-12-04');
+  assert.deepEqual(candidates.map(row => row.id), ['1', '2', '4']);
+  assert.deepEqual(candidates.map(row => row.candidateReason), ['distance', 'name', 'distance']);
   assert.equal(conditionalRacePredictions(undefined).length, 0);
+  assert.equal(conditionalRacePredictions(candidates[0]).length, 3); // candidate status alone does not confirm it in the UI
   const forecasts = conditionalRacePredictions(candidates[0]);
-  assert.equal(forecasts.length, 3);
-  assert.equal(forecasts[0].seconds, 1500);
+  assert.equal(forecasts[0].seconds, 1800);
   assert.equal(forecasts[2].seconds, null);
+  assert.equal(raceTestCandidates(runs, { start: '2026-09-01', end: today }, () => false).length, 0);
 });

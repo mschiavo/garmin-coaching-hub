@@ -37,6 +37,10 @@ function buildV2Archive() {
     distance_m: 5000, duration_s: 1500, average_hr: 170, elevation_gain_m: null, elevation_loss_m: null, cadence_spm: null,
     power_w: null, temperature_c: null, fastest_1000_s: null, hr_zone_1_s: null, hr_zone_2_s: null, hr_zone_3_s: null,
     hr_zone_4_s: null, hr_zone_5_s: null });
+  activities.push({ id: String(activities.length + 1), date: '2026-12-03', type: 'running', name: 'Corsa sintetica senza etichetta',
+    distance_m: 9999, duration_s: 3352, moving_duration_s: 3348, average_hr: 165, elevation_gain_m: null, elevation_loss_m: null, cadence_spm: null,
+    power_w: null, temperature_c: null, fastest_1000_s: null, hr_zone_1_s: null, hr_zone_2_s: null, hr_zone_3_s: null,
+    hr_zone_4_s: null, hr_zone_5_s: null });
   const daily: Record<string, unknown>[] = Array.from({ length: 40 }, (_, i) => ({ date: shift('2026-11-03', i),
     sleep_h: 7.2, hrv: 50 + i % 3, resting_hr: 55, stress: 22, bb_charged: 55, bb_drained: 38, steps: 9000 }));
   const runCounts = new Map<string, number>();
@@ -150,15 +154,44 @@ test('verified archive shows volume, comparable efficiency and only confirmed ra
     expect(await weeklyTableRegion.evaluate(node => node.scrollWidth)).toBeGreaterThan(await weeklyTableRegion.evaluate(node => node.clientWidth));
   }
   await expect(page.getByText('Previsione non disponibile. Serve, negli ultimi 90 giorni')).toHaveCount(0);
-  const testId = String(source.activities.find(row => row.name === 'Test 5 km')?.id);
-  await page.getByLabel('Riferimento gara o test').selectOption(testId);
-  const confirmation = page.getByLabel(/Confermo che era uno sforzo/);
-  await expect(confirmation).not.toBeChecked();
-  await confirmation.check();
-  await expect(page.getByRole('table', { name: 'Stime condizionate alle distanze gara' })).toBeVisible();
-  await expect(page.getByRole('table').getByText('Mezza maratona')).toBeVisible();
-  await expect(page.getByRole('table').getByText('Non disponibile')).toBeVisible();
+  const candidateId = String(source.activities.find(row => row.name === 'Corsa sintetica senza etichetta')?.id);
+  await page.getByLabel('Attività candidata gara o test').selectOption(candidateId);
+  await expect(page.getByText(/La distanza vicina a una misura standard identifica soltanto una candidata/)).toBeVisible();
+  await expect(page.getByText(/durata Garmin registrata 55:52 · tempo in movimento Garmin 55:48/)).toBeVisible();
+  const raceConfirmation = page.getByLabel('Confermo che questa attività era una gara o un test.');
+  const currentFormConfirmation = page.getByLabel('Ritengo che questo riferimento storico rappresenti ancora la mia forma attuale.');
+  await expect(raceConfirmation).not.toBeChecked();
+  await expect(currentFormConfirmation).toBeDisabled();
+  await expect(page.getByRole('table', { name: 'Stime Riegel condizionate al riferimento storico confermato' })).toHaveCount(0);
+  await raceConfirmation.check();
+  await expect(page.getByRole('table', { name: 'Stime Riegel condizionate al riferimento storico confermato' })).toBeVisible();
+  const predictions = page.getByRole('table', { name: 'Stime Riegel condizionate al riferimento storico confermato' });
+  await expect(predictions.getByText('Mezza maratona')).toBeVisible();
+  await expect(predictions.getByRole('row')).toHaveCount(4);
+  await expect(currentFormConfirmation).not.toBeDisabled();
+  await expect(page.getByText(/Questa è una proiezione condizionata da un riferimento storico e non descrive automaticamente la forma attuale/)).toBeVisible();
+  await currentFormConfirmation.check();
+  await expect(page.getByText(/Hai indicato che il riferimento storico rappresenta ancora la tua forma attuale/)).toBeVisible();
+  const savedPreference = await page.evaluate(() => Object.entries(localStorage).find(([key]) => key.startsWith('gch.performance-reference.v1.'))?.[1] ?? null);
+  expect(savedPreference).not.toBeNull();
+  expect(JSON.parse(savedPreference!)).toEqual({ referenceId: candidateId, raceConfirmed: true, currentFormConfirmed: true });
+  expect(await page.evaluate(() => Object.keys(localStorage).some(key => key === 'gch.performance-reference.v1.synthetic-user'))).toBe(true);
+  await page.reload();
+  await navigateTo(page, 'performance');
+  await expect(page.getByLabel('Attività candidata gara o test')).toHaveValue(candidateId);
+  await expect(page.getByLabel('Confermo che questa attività era una gara o un test.')).toBeChecked();
+  await expect(page.getByLabel('Ritengo che questo riferimento storico rappresenti ancora la mia forma attuale.')).toBeChecked();
+  await page.getByRole('button', { name: 'Revoca conferma' }).click();
+  await expect(raceConfirmation).not.toBeChecked();
+  await expect(currentFormConfirmation).not.toBeChecked();
+  await expect(page.getByRole('table', { name: 'Stime Riegel condizionate al riferimento storico confermato' })).toHaveCount(0);
+  await raceConfirmation.check();
+  await currentFormConfirmation.check();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(await page.evaluate(() => document.documentElement.clientWidth));
   await page.screenshot({ path: testInfo.outputPath(isMobile ? 'performance-insights-mobile.png' : 'performance-insights-desktop.png'), fullPage: true, animations: 'disabled' });
+  const namedTestId = String(source.activities.find(row => row.name === 'Test 5 km')?.id);
+  await page.getByLabel('Attività candidata gara o test').selectOption(namedTestId);
+  await expect(page.getByText(/durata Garmin registrata 25:00 · tempo in movimento Garmin non esposto dall’API corrente/)).toBeVisible();
+  await expect(page.getByLabel('Confermo che questa attività era una gara o un test.')).not.toBeChecked();
   expect(errors).toEqual([]);
 });

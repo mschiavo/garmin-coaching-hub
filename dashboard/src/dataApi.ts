@@ -78,6 +78,7 @@ function cursorFor(kind: Collection, row: ActivityRow | DailyRow | Coverage): Cu
   if (kind === 'activities') {
     const activity = row as ActivityRow;
     if (!activityId(activity.id) || !hasMetrics(activity, ['distance_m','duration_s','average_hr', ...extendedFields.map(([key]) => key)]) ||
+      (activity.moving_duration_s !== undefined && !numberOrNull(activity.moving_duration_s)) ||
       ![activity.name,activity.type].every(value => value === null || typeof value === 'string')) throw new ArchiveError('schema');
     return { date: row.date, key: String(activity.id) };
   }

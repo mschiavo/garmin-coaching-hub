@@ -138,11 +138,20 @@ export function verifiedRecovery(rows: DailyRow[], archive: Archive | null, peri
 }
 
 const raceName = /\b(race|gara|test|time\s*trial|crono|parkrun)\b/i;
+const referenceDistancesKm = [5, 10, 21.0975] as const;
+export type RaceTestCandidate = ActivityRow & { candidateReason: 'name' | 'distance' };
 export function raceTestCandidates(rows: ActivityRow[], period: Period, covered: Covered) {
   const recentStart = shift(period.end, -89);
-  return rows.filter(row => isRun(row) && validDate(row.date) && row.date >= recentStart && inside(row.date, period) &&
-    raceName.test(row.name ?? '') && positive(row.distance_m) && positive(row.duration_s) &&
-    row.distance_m / 1000 >= 3 && row.distance_m / 1000 <= 42.195 && covered({ start: row.date, end: row.date }));
+  return rows.flatMap(row => {
+    if (!isRun(row) || !validDate(row.date) || row.date < recentStart || !inside(row.date, period) ||
+      !positive(row.distance_m) || !positive(row.duration_s) || row.distance_m / 1000 < 3 ||
+      row.distance_m / 1000 > 42.195 || !covered({ start: row.date, end: row.date })) return [];
+    const named = raceName.test(row.name ?? '');
+    const distanceCandidate = row.type === 'running' && referenceDistancesKm.some(target =>
+      Math.abs(row.distance_m! / 1000 - target) <= Math.max(0.1, target * 0.01));
+    if (!named && !distanceCandidate) return [];
+    return [{ ...row, candidateReason: named ? 'name' as const : 'distance' as const }];
+  });
 }
 
 export function conditionalRacePredictions(reference: ActivityRow | undefined) {
